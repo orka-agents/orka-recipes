@@ -73,6 +73,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 command -v kubectl >/dev/null 2>&1 || die "kubectl is required"
+[[ "$orka_namespace" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "--namespace must be a Kubernetes namespace name"
 if [[ "$install_orka" == 1 ]]; then
   command -v helm >/dev/null 2>&1 || die "helm is required"
 fi
@@ -133,8 +134,12 @@ vekil_ready() {
 }
 
 deploy_vekil() {
-  log "Installing Vekil in vekil-system"
-  kc apply -f "$here/manifests/vekil.yaml" >/dev/null
+  local manifest
+  log "Installing Vekil in vekil-system, open to Orka's provider proxy in $orka_namespace"
+  manifest="$(sed "s/^\( *kubernetes\.io\/metadata\.name:\) orka-system$/\1 $orka_namespace/" "$here/manifests/vekil.yaml")"
+  [[ "$(grep -c "kubernetes\.io/metadata\.name: $orka_namespace\$" <<<"$manifest")" == 1 ]] ||
+    die "could not set the Orka namespace in manifests/vekil.yaml"
+  kc apply -f - <<<"$manifest" >/dev/null
   gateway_url="http://vekil.vekil-system.svc:1337"
 }
 

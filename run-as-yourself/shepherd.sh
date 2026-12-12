@@ -163,7 +163,8 @@ if [[ -n "$schedule" && -z "$mine_repo" && "$runtime" == copilot ]]; then
 fi
 case "$read_with_token" in auto | always | never) ;; *) die "--read-with-token must be auto, always or never" ;; esac
 case "$update_strategy" in merge | rebase) ;; *) die "--update-strategy must be merge or rebase" ;; esac
-[[ "$timeout" =~ ^[0-9]+[smh]$ ]] || die "--timeout must look like 45m, 2h or 900s"
+[[ "$timeout" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ && "$timeout" =~ [1-9] ]] ||
+  die "--timeout must look like 45m, 2h, 1h30m or 900s"
 [[ "$post_comment" == 0 || "$wait_task" == 1 ]] || die "--comment needs --wait"
 [[ -n "$token_file" || -f "$playbook" ]] || die "playbook not found: $playbook"
 
@@ -176,6 +177,7 @@ fi
 for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die "sha256sum or shasum is required"
 
 kc() {
   if [[ -n "$context" ]]; then kubectl --context "$context" "$@"; else kubectl "$@"; fi
@@ -193,6 +195,8 @@ parse_url() {
   local url="${1%/}" re_pr='^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#].*)?$'
   local re_repo='^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$'
   if [[ "$url" =~ $re_pr ]]; then
+    [[ -z "$schedule" ]] ||
+      die "--schedule takes a repository URL, not a pull request; for your own pull requests use --mine <owner>/<repo> --schedule '<cron>'"
     owner="${BASH_REMATCH[1]}"; repo="${BASH_REMATCH[2]}"; number="${BASH_REMATCH[3]}"
   elif [[ -n "$schedule" && "$url" =~ $re_repo ]]; then
     owner="${BASH_REMATCH[1]}"; repo="${BASH_REMATCH[2]}"; number=""
@@ -202,17 +206,26 @@ parse_url() {
   fi
 }
 
-seconds_of() {
-  local value="${1%?}"
-  case "$1" in
-    *s) printf '%s' "$value" ;;
-    *m) printf '%s' "$((value * 60))" ;;
-    *h) printf '%s' "$((value * 3600))" ;;
-  esac
+duration_seconds() {
+  local re='^(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)(\.[0-9]+)?s)?$'
+  [[ -n "$1" && "$1" =~ $re ]] || return 1
+  printf '%s' "$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))"
 }
 
 dns_name() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-' | sed 's/^-//; s/-$//'
+}
+
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+short_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c1-8
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -c1-8
+  fi
 }
 
 ensure_agent() {
@@ -296,13 +309,15 @@ gh_graphql() {
 prompt_defs='
 def short: .[0:12];
 def cap($n): if length > $n then .[0:$n] + " ...(truncated)" else . end;
-def quoted: cap(1500) | split("\n") | map("> " + .) | join("\n");
+def oneline: tostring | gsub("[\\p{Cc}\\p{Zl}\\p{Zp}]+"; " ");
+def field($n): oneline | cap($n);
+def quoted: cap(1500) | gsub("\r\n?|[\\x{85}\\p{Zl}\\p{Zp}]"; "\n") | split("\n") | map("> " + .) | join("\n");
 def failed: (.conclusion // .state // "") as $s
   | ["FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","ERROR"] | index([$s]) != null;
 def isbot: (.author.__typename == "Bot") and
   (($bots | length) == 0 or ((.author.login | sub("\\[bot\\]$"; "")) as $l
     | any($bots[]; sub("\\[bot\\]$"; "") == $l)));
-def checkname: (.name // .context // "unnamed") | cap(100);
+def checkname: (.name // .context // "unnamed") | field(100);
 def shepherd_prompt:
   .data as $d | $d.repository.pullRequest as $pr | ($d.viewer.login) as $me
   | ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // []) as $checks
@@ -322,8 +337,8 @@ def shepherd_prompt:
     "Pull request: #\($pr.number) by \($pr.author.login)\(if $pr.isDraft then " (draft)" else "" end)",
     "Title:",
     ($pr.title | cap(300) | quoted),
-    "Base: \($d.repository.nameWithOwner) branch \($pr.baseRefName) at \($pr.baseRefOid | short)",
-    "Head: \($pr.headRepository.nameWithOwner) branch \($pr.headRefName) at \($pr.headRefOid | short) (your checkout)",
+    "Base: \($d.repository.nameWithOwner) branch \($pr.baseRefName | field(200)) at \($pr.baseRefOid | short)",
+    "Head: \($pr.headRepository.nameWithOwner) branch \($pr.headRefName | field(200)) at \($pr.headRefOid | short) (your checkout)",
     "From a fork: \(if $pr.isCrossRepository then "yes" else "no" end)",
     "Branch state: \($branch) (mergeable \($pr.mergeable), merge state \($pr.mergeStateStatus))",
     "",
@@ -332,8 +347,8 @@ def shepherd_prompt:
       | if ($f | length) == 0 then "None." else
         ($f[] | checkname as $n
           | "- \($n): \(.conclusion // .state); also failing on the base branch: \(if ($basefail | index([$n])) != null then "yes" else "no" end)"
-            + (if .detailsUrl // .targetUrl then " (\(.detailsUrl // .targetUrl))" else "" end)
-            + ([.annotations.nodes[]? | "\n  - \(.annotationLevel) at \(.path):\(.location.start.line)-\(.location.end.line)"
+            + (if .detailsUrl // .targetUrl then " (\(.detailsUrl // .targetUrl | field(300)))" else "" end)
+            + ([.annotations.nodes[]? | "\n  - \(.annotationLevel) at \(.path // "" | field(200)):\(.location.start.line)-\(.location.end.line)"
                 + (if $citext then "\n" + (.message | cap(300) | quoted) else "" end)] | join("")))
         end ),
     "",
@@ -343,14 +358,14 @@ def shepherd_prompt:
     "",
     "## Unresolved review threads from bots",
     ( if ($threads | length) == 0 then "None." else
-        ($threads[0:30][] | "### \(.path):\(.line // "file")\(if .isOutdated then " (outdated)" else "" end)",
+        ($threads[0:30][] | "### \(.path // "" | field(200)):\(.line // "file")\(if .isOutdated then " (outdated)" else "" end)",
           (.comments.nodes[] | "\(.author.login) wrote:\n\(.body | quoted)")) end ),
     "",
     "## Reviews from bots",
     ( if ($reviews | length) == 0 then "None." else
         ($reviews[-10:][] | "### \(.author.login) (\(.state))\n\(.body | quoted)") end ),
     "",
-    "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName) as one commit."
+    "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName | field(200)) as one commit."
   ] | join("\n");
 '
 
@@ -407,7 +422,7 @@ commit_identity() {
 }
 
 create_task() {
-  local pr_json name existing viewer author head_repo head_url sha branch private repo_label
+  local pr_json name existing same="" viewer author head_repo head_url sha branch private repo_label pr_url
   local author_name="" author_email="" message read=false
   log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
@@ -445,17 +460,26 @@ create_task() {
     message+=$'\nSigned-off-by: '"$author_name <$author_email>"$'\n'
   fi
 
-  name="$(dns_name "shepherd-${repo:0:30}-$number-${sha:0:7}")"
+  pr_url="https://github.com/$owner/$repo/pull/$number"
+  name="$(dns_name "shepherd-${repo:0:20}-$number-${sha:0:7}-$(short_hash "$(lower "$owner/$repo")#$number@$sha")")"
   repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
   if [[ "$dry_run" != 1 ]]; then
     existing="$(kc -n "$namespace" get tasks \
       -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
-      jq -r --arg sha "$sha" '[.items[]
+      jq -r --arg sha "$sha" --arg url "$pr_url" '[.items[]
+        | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
         | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
             or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
         | "\(.metadata.name) \(.status.phase // "Pending")"] | first // ""')"
-    if [[ -z "$existing" ]] && kc -n "$namespace" get task "$name" >/dev/null 2>&1; then
-      existing="$name $(kc -n "$namespace" get task "$name" -o jsonpath='{.status.phase}')"
+    if [[ -z "$existing" ]] && same="$(kc -n "$namespace" get task "$name" -o json 2>/dev/null)"; then
+      if jq -e --arg sha "$sha" --arg url "$pr_url" '
+          (.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase)
+          and .metadata.labels["orka-run-as-yourself/head-sha"] == $sha' >/dev/null <<<"$same"; then
+        existing="$name $(jq -r '.status.phase // ""' <<<"$same")"
+      else
+        log "note: Task $namespace/$name belongs to another pull request or head; using a new name"
+        name="$(dns_name "${name:0:52}-$(date +%s)")"
+      fi
     fi
     if [[ -n "$existing" ]]; then
       if [[ "$force" != 1 ]]; then
@@ -473,7 +497,7 @@ create_task() {
 
   log "Creating Task $namespace/$name for $branch at ${sha:0:12}"
   jq --arg name "$name" --arg ns "$namespace" --arg agent "$agent" \
-    --arg timeout "$timeout" --arg url "https://github.com/$owner/$repo/pull/$number" \
+    --arg timeout "$timeout" --arg url "$pr_url" \
     --arg repo "$head_url" --arg sha "$sha" --arg branch "$branch" --arg secret "$token_secret" \
     --argjson read "$read" --arg author "$author_name" --arg email "$author_email" \
     --arg message "$message" --arg signing "$signing_key_secret" --arg number "$number" \
@@ -484,8 +508,13 @@ create_task() {
 }
 
 wait_for_task() {
-  local deadline phase="" last="" delivery
-  deadline=$(($(date +%s) + $(seconds_of "$timeout") + 900))
+  local deadline phase="" last="" delivery task_timeout seconds
+  task_timeout="$(kc -n "$namespace" get task "$task_name" -o jsonpath='{.spec.timeout}' 2>/dev/null || true)"
+  if ! seconds="$(duration_seconds "$task_timeout")"; then
+    [[ -z "$task_timeout" ]] || log "note: cannot read the Task's timeout '$task_timeout'; using $timeout"
+    seconds="$(duration_seconds "$timeout")"
+  fi
+  deadline=$(($(date +%s) + seconds + 900))
   log "Waiting for Task $namespace/$task_name"
   while :; do
     phase="$(kc -n "$namespace" get task "$task_name" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
@@ -585,7 +614,7 @@ create_monitor() {
   if [[ "${#bots[@]}" == 0 ]]; then
     log "note: no --bot given, so the schedule addresses no bot threads; it still addresses unresolved threads from people with write access"
   fi
-  name="$(dns_name "shepherd-${owner:0:20}-${repo:0:30}")"
+  name="$(dns_name "shepherd-${owner:0:16}-${repo:0:24}-$(short_hash "$(lower "$owner/$repo")")")"
 
   log "Ensuring Agent $namespace/$reviewer"
   jq -n --arg name "$reviewer" --arg ns "$namespace" --arg runtime "$runtime" --arg model "$model" '{
@@ -685,7 +714,7 @@ mine_run() {
 create_cronjob() {
   local name sa="pr-shepherd-cron" bot
   local -a run_args
-  name="$(dns_name "shepherd-mine-${owner:0:16}-${repo:0:20}")"
+  name="$(dns_name "shepherd-mine-${owner:0:12}-${repo:0:16}-$(short_hash "$(lower "$owner/$repo")")")"
   run_args=(--mine "$owner/$repo" --namespace "$namespace" --token-secret "$token_secret"
     --read-with-token "$read_with_token" --timeout "$timeout")
   [[ -z "$commit_as" ]] || run_args+=(--commit-as "$commit_as")

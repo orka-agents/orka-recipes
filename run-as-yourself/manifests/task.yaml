@@ -9,7 +9,7 @@
 apiVersion: core.orka.ai/v1alpha1
 kind: Task
 metadata:
-  name: shepherd-project-42-0123abc
+  name: shepherd-project-42-0123abc-1f2e3d4c
   namespace: orka-system
   labels:
     app.kubernetes.io/part-of: orka-run-as-yourself

@@ -2,12 +2,49 @@
 
 Shepherd your own pull requests with an Orka coding agent that pushes as you and
 thinks with models from your own GitHub Copilot plan. Two commands set it up on
-a Kubernetes cluster, kind included:
+a Kubernetes cluster, kind included.
+
+## Quick start
+
+You need:
+
+- Docker and `kind` for a local cluster, or a Kubernetes cluster you can
+  install CRDs and cluster RBAC on;
+- `kubectl`, `helm` 3, `jq`, `curl`, and GitHub CLI (`gh`) signed in as you
+  (`gh auth status`);
+- a GitHub Copilot plan on the same GitHub account;
+- an open pull request of yours on a branch you can push to.
+
+From this folder:
 
 ```bash
+kind create cluster          # skip this if you already have a cluster
 gh auth token | ./setup.sh
 ./shepherd.sh --wait https://github.com/<owner>/<repo>/pull/<number>
 ```
+
+`setup.sh` asks you for one thing. It installs Vekil, the model gateway, and
+prints the GitHub device code Vekil gets for its sign-in. Open
+`https://github.com/login/device` in a browser signed in to the account with
+the Copilot plan, enter the code and approve; the script waits for that, then
+finishes. Installing takes a few minutes. `shepherd.sh` asks for nothing: it
+reads the pull request with your `gh` login, runs the agent once, and prints
+its summary.
+
+To stop, press Ctrl-C: that stops the waiting, and the run itself ends on its
+own within its timeout (45 minutes by default). Scheduled runs stop when you
+delete their CronJob or monitor:
+
+```bash
+kubectl -n orka-system delete cronjobs,repositorymonitors -l app.kubernetes.io/part-of=orka-run-as-yourself
+```
+
+To clean up a kind cluster, run `kind delete cluster`; on another cluster, see
+[Clean up](#clean-up). Then revoke the GitHub CLI token and Vekil's Copilot
+sign-in, as "Revoking it" under [Your GitHub identity](#your-github-identity)
+describes.
+
+## How it works
 
 Built by hand, this job is usually a scheduled container that installs `gh` and
 an agent CLI and keeps a GitHub token in the agent's environment. Here each
@@ -15,11 +52,11 @@ piece is Orka's own, and the agent never holds the token:
 
 | Piece | What does it |
 | --- | --- |
-| Models | [Vekil](https://github.com/sozercan/vekil), signed in to your Copilot plan, behind Orka's provider proxy |
-| Agent | Orka's built-in Codex runtime, with a short PR-shepherd playbook as its instructions |
+| Models | [Vekil](https://github.com/sozercan/vekil), signed in to your Copilot plan, behind Orka's [provider proxy](https://orka-agents.github.io/orka/docs/provider-proxy) |
+| Agent | Orka's built-in Codex [agent runtime](https://orka-agents.github.io/orka/docs/agent-runtimes), with a short PR-shepherd playbook as its instructions |
 | GitHub identity | Your token in a Kubernetes Secret, used only by Orka's clean-room publisher |
 | One run | An agent Task bound to the pull request's head commit |
-| On a schedule | A CronJob that runs as you and makes a Task for each new head of your open pull requests; or, for maintainers, a `RepositoryMonitor` for labelled pull requests |
+| On a schedule | A CronJob that runs as you and makes a Task for each new head of your open pull requests; or, for maintainers, a [`RepositoryMonitor`](https://orka-agents.github.io/orka/docs/repository-monitors) for labelled pull requests |
 
 The agent edits a checkout. It has no token and no way to merge, approve,
 close, label or comment. When it finishes, Orka's publisher commits the change
@@ -35,8 +72,10 @@ signing fields, `expectedRemoteSHA` for pushing onto an existing branch, and
 `RepositoryMonitor` repairs of fork pull requests and bot review threads. `main`
 adds things this recipe doesn't need, such as rotating a credential while a
 Task is running ([#1744](https://github.com/orka-agents/orka/pull/1744)). To try
-`main`, pass `--orka-chart <checkout>/manifest_staging/charts/orka` to
-`setup.sh`.
+`main`, clone `github.com/orka-agents/orka` and pass
+`--orka-chart <checkout>/manifest_staging/charts/orka` to `setup.sh`. Orka's
+[installation guide](https://orka-agents.github.io/orka/docs/installation)
+covers the chart's other settings.
 
 ## Before you start
 
@@ -50,9 +89,9 @@ Task is running ([#1744](https://github.com/orka-agents/orka/pull/1744)). To try
 
 ## 1. Set up
 
+From this folder:
+
 ```bash
-git clone https://github.com/orka-agents/orka-recipes
-cd orka-recipes/run-as-yourself
 gh auth token | ./setup.sh
 ```
 
@@ -63,8 +102,11 @@ gh auth token | ./setup.sh
 2. installs Vekil in `vekil-system` ([`manifests/vekil.yaml`](manifests/vekil.yaml))
    and shows its GitHub sign-in code;
 3. installs Orka 0.4.0 in `orka-system`, with the provider proxy pointed at
-   Vekil;
-4. stores the token as the Secret `orka-system/github-as-me`, key `token`;
+   Vekil. With `--namespace`, Orka goes there instead, and Vekil's network
+   policy admits the proxy from that namespace; pass the same `--namespace` to
+   `shepherd.sh`;
+4. stores the token as the Secret `github-as-me` in Orka's namespace, key
+   `token`;
 5. waits for you to finish the Vekil sign-in.
 
 The sign-in looks like this:
@@ -118,8 +160,8 @@ runs once per head commit unless you pass `--force`.
 What you'll see:
 
 ```text
-==> Creating Task orka-system/shepherd-project-42-0123abc for fix-parser at 0123abc0123a
-==> Waiting for Task orka-system/shepherd-project-42-0123abc
+==> Creating Task orka-system/shepherd-project-42-0123abc-1f2e3d4c for fix-parser at 0123abc0123a
+==> Waiting for Task orka-system/shepherd-project-42-0123abc-1f2e3d4c
 ==> phase Running, delivery NotRequested
 ==> phase Succeeded, delivery VerifiedExact
 Delivery: VerifiedExact
@@ -342,7 +384,7 @@ It replaces the instructions for every later run of that Agent. Keep the parts
 that match how Orka works: the agent can only edit files, and Orka pushes one
 commit. The `copilot` runtime rejects instructions that contain an at sign.
 Codex and Claude Agents can also load Agent Skills from a digest-pinned image;
-see Orka's runtime skills guide.
+see Orka's [runtime skills guide](https://orka-agents.github.io/orka/docs/guides/runtime-skills).
 
 ## Runtime and model
 
@@ -355,7 +397,8 @@ see Orka's runtime skills guide.
 All three reach your plan the same way: runtime, Orka's provider proxy, Vekil,
 Copilot. The built-in runtime images have no language toolchains, so the agent
 can read and edit code but can't build it or run tests. Give it a toolbox
-(Orka's toolboxes guide) for that.
+(Orka's [toolboxes guide](https://orka-agents.github.io/orka/docs/guides/toolboxes))
+for that.
 
 ## Limits
 
