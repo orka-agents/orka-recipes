@@ -1,0 +1,137 @@
+# Scheduled shepherd for your own pull requests, with no label and no rights
+# on the repository beyond your own pull requests. shepherd.sh --mine
+# owner/repo --schedule CRON creates the same objects:
+#
+#   kubectl -n orka-system create configmap pr-shepherd-script \
+#     --from-file=shepherd.sh=shepherd.sh
+#   kubectl -n orka-system label configmap pr-shepherd-script \
+#     app.kubernetes.io/part-of=orka-run-as-yourself
+#   kubectl -n orka-system apply -f manifests/mine-cronjob.yaml
+#
+# The pr-shepherd Agent must already exist (see manifests/agent.yaml).
+#
+# Each run lists your open, non-draft pull requests in the repository as you,
+# and creates one Task per head commit that has none yet. Your token reaches
+# only this Job's Pod, as a read-only file. The ServiceAccount can only create
+# and read Tasks in orka-system, but those Tasks push with your token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pr-shepherd-cron
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pr-shepherd-cron
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+rules:
+  - apiGroups: ["core.orka.ai"]
+    resources: ["tasks"]
+    verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pr-shepherd-cron
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pr-shepherd-cron
+subjects:
+  - kind: ServiceAccount
+    name: pr-shepherd-cron
+    namespace: orka-system
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: shepherd-mine-example-project
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: orka-run-as-yourself
+            app.kubernetes.io/name: pr-shepherd-cron
+        spec:
+          serviceAccountName: pr-shepherd-cron
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: shepherd
+              # Any image with bash, curl, jq and kubectl works.
+              image: docker.io/alpine/k8s:1.36.7@sha256:43858221294d9744b8782bd5f7b11da782e9f635d3a7e07738800f8482a5a757
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/opt/shepherd/shepherd.sh"]
+              args: ["--mine", "example/project", "--namespace", "orka-system",
+                     "--token-secret", "github-as-me", "--read-with-token", "auto",
+                     "--timeout", "45m"]
+              env:
+                - name: SHEPHERD_GITHUB_TOKEN_FILE
+                  value: /var/run/secrets/github/token
+                - name: SHEPHERD_GITHUB_API_URL
+                  value: https://api.github.com
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 256Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /opt/shepherd
+                  readOnly: true
+                - name: github-token
+                  mountPath: /var/run/secrets/github
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: script
+              configMap:
+                name: pr-shepherd-script
+                defaultMode: 0444
+            - name: github-token
+              secret:
+                secretName: github-as-me
+                defaultMode: 0440
+                items:
+                  - key: token
+                    path: token
+            - name: tmp
+              emptyDir: {}

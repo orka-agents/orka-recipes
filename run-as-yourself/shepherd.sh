@@ -2,6 +2,7 @@
 # Shepherd your own pull requests with an Orka agent that runs as you.
 #
 #   ./shepherd.sh https://github.com/<owner>/<repo>/pull/<number>
+#   ./shepherd.sh --mine <owner>/<repo> [--schedule '*/30 * * * *']
 #   ./shepherd.sh --schedule '*/30 * * * *' https://github.com/<owner>/<repo>
 #
 # Run ./shepherd.sh --help for the options.
@@ -34,11 +35,16 @@ update_strategy="merge"
 bots=()
 target=""
 wait_only_task=""
+mine_repo=""
+cron_image="${SHEPHERD_CRON_IMAGE:-docker.io/alpine/k8s:1.36.7@sha256:43858221294d9744b8782bd5f7b11da782e9f635d3a7e07738800f8482a5a757}"
+github_api_url="${SHEPHERD_GITHUB_API_URL:-https://api.github.com}"
+token_file="${SHEPHERD_GITHUB_TOKEN_FILE:-}"
 
 usage() {
   cat <<'EOF'
 Usage:
   shepherd.sh [options] <pull-request-url>
+  shepherd.sh [options] --mine <owner>/<repo> [--schedule '<cron>']
   shepherd.sh [options] --schedule '<cron>' <repository-url>
   shepherd.sh --wait [--comment] --task <task-name>
 
@@ -47,11 +53,16 @@ Task for the pull request. The Task starts from the pull request's head commit
 and, if the agent changes anything, Orka's publisher pushes one commit to the
 head branch with the token in github-as-me. The agent never sees the token.
 
-The second form shepherds every open pull request in the repository that has
-the label "shepherd", on a schedule, through an Orka RepositoryMonitor that
-uses the same pr-shepherd Agent.
+The second form does the same for each of your own open, non-draft pull
+requests in the repository, skipping heads that already have a Task. With
+--schedule it installs an in-cluster CronJob that repeats this as you; it
+needs no label and no rights on the repository beyond your own pull requests.
 
-The third form waits for a Task created earlier.
+The third form shepherds every open pull request in the repository that has
+the label "shepherd", on a schedule, through an Orka RepositoryMonitor that
+uses the same pr-shepherd Agent. It is for maintainers who can label.
+
+The fourth form waits for a Task created earlier.
 
 Options:
   --namespace NS            Orka namespace (default: orka-system)
@@ -83,8 +94,10 @@ Options:
   --dry-run                 print the objects instead of creating them
 
 Schedule options:
-  --schedule CRON           create the scheduled form for a repository
-  --label NAME              opt-in label (default: shepherd)
+  --mine OWNER/REPO         shepherd your own open pull requests in OWNER/REPO
+  --schedule CRON           with --mine, install a CronJob; with a repository
+                            URL, create a RepositoryMonitor
+  --label NAME              RepositoryMonitor opt-in label (default: shepherd)
   --update-strategy MODE    merge (default) or rebase for branches behind base
   -h, --help                show this help
 EOF
@@ -115,6 +128,7 @@ while [[ $# -gt 0 ]]; do
     --timeout) timeout="${2:?--timeout needs a value}"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --schedule) schedule="${2:?--schedule needs a cron expression}"; shift 2 ;;
+    --mine) mine_repo="${2:?--mine needs owner/repo}"; shift 2 ;;
     --label) label="${2:?--label needs a value}"; shift 2 ;;
     --update-strategy) update_strategy="${2:?--update-strategy needs a value}"; shift 2 ;;
     -h | --help) usage; exit 0 ;;
@@ -126,7 +140,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$wait_only_task" ]]; then
-  [[ -z "$target" && -z "$schedule" && "$wait_task" == 1 ]] || die "--task takes no URL and needs --wait"
+  [[ -z "$target" && -z "$schedule" && -z "$mine_repo" && "$wait_task" == 1 ]] ||
+    die "--task takes no URL and needs --wait"
+elif [[ -n "$mine_repo" ]]; then
+  [[ -z "$target" ]] || die "--mine takes owner/repo and no URL"
+  [[ "$mine_repo" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]] || die "--mine needs owner/repo"
+  [[ "$wait_task" == 0 ]] || die "--mine does not wait; follow the Tasks with kubectl"
+  [[ "$force" == 0 ]] || die "--mine runs each head once; use --force with a pull request URL instead"
 else
   [[ -n "$target" ]] || { usage >&2; exit 2; }
 fi
@@ -138,14 +158,22 @@ case "$runtime/$model" in
   claude/gpt-* | claude/o[0-9]* | codex/claude-* | copilot/claude-*)
     die "--runtime $runtime cannot use $model; pick a matching --model" ;;
 esac
-[[ -z "$schedule" || "$runtime" != copilot ]] || die "RepositoryMonitor refuses copilot Agents; use --runtime codex or claude with --schedule"
+if [[ -n "$schedule" && -z "$mine_repo" && "$runtime" == copilot ]]; then
+  die "RepositoryMonitor refuses copilot Agents; use --runtime codex or claude with --schedule"
+fi
 case "$read_with_token" in auto | always | never) ;; *) die "--read-with-token must be auto, always or never" ;; esac
 case "$update_strategy" in merge | rebase) ;; *) die "--update-strategy must be merge or rebase" ;; esac
 [[ "$timeout" =~ ^[0-9]+[smh]$ ]] || die "--timeout must look like 45m, 2h or 900s"
 [[ "$post_comment" == 0 || "$wait_task" == 1 ]] || die "--comment needs --wait"
-[[ -f "$playbook" ]] || die "playbook not found: $playbook"
+[[ -n "$token_file" || -f "$playbook" ]] || die "playbook not found: $playbook"
 
-for tool in kubectl jq gh curl; do
+if [[ -n "$token_file" ]]; then
+  [[ -r "$token_file" ]] || die "cannot read the token file $token_file"
+  required_tools=(kubectl jq curl)
+else
+  required_tools=(kubectl jq gh curl)
+fi
+for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 
@@ -236,7 +264,32 @@ github_query() {
     }
   }
 }'
-  gh api graphql -f query="$query" -F owner="$owner" -F repo="$repo" -F number="$number"
+  gh_graphql "$query" "$(jq -n --arg owner "$owner" --arg repo "$repo" --argjson number "$number" \
+    '{owner: $owner, repo: $repo, number: $number}')"
+}
+
+gh_graphql() {
+  local query="$1" vars="$2" response body key type value
+  local -a args
+  if [[ -n "$token_file" ]]; then
+    { set +x; } 2>/dev/null
+    body="$(mktemp)"
+    jq -n --arg query "$query" --argjson variables "$vars" '{query: $query, variables: $variables}' >"$body"
+    response="$(printf 'Authorization: bearer %s\n' "$(<"$token_file")" |
+      curl -fsS -H @- -H 'Content-Type: application/json' --data-binary @"$body" \
+        "$github_api_url/graphql")" || { unlink "$body"; die "the GitHub API refused the request"; }
+    unlink "$body"
+  else
+    args=(api graphql -f "query=$query")
+    while IFS=$'\t' read -r key type value; do
+      if [[ "$type" == number ]]; then args+=(-F "$key=$value"); else args+=(-f "$key=$value"); fi
+    done < <(jq -r 'to_entries[] | [.key, (.value | type), (.value | tostring)] | @tsv' <<<"$vars")
+    response="$(gh "${args[@]}")" || die "gh could not query GitHub"
+  fi
+  if jq -e '(.errors // []) | length > 0' >/dev/null <<<"$response"; then
+    die "GitHub returned: $(jq -r '[.errors[].message] | join("; ")' <<<"$response")"
+  fi
+  printf '%s\n' "$response"
 }
 
 # shellcheck disable=SC2016 # a jq program, not shell expansions
@@ -306,7 +359,8 @@ task_jq='{
   apiVersion: "core.orka.ai/v1alpha1", kind: "Task",
   metadata: {
     name: $name, namespace: $ns,
-    labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself", "orka-run-as-yourself/pr-number": $number},
+    labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself", "orka-run-as-yourself/pr-number": $number,
+      "orka-run-as-yourself/head-sha": $sha, "orka-run-as-yourself/repo": $repolabel},
     annotations: {"orka-run-as-yourself/pull-request": $url}
   },
   spec: {
@@ -353,9 +407,9 @@ commit_identity() {
 }
 
 create_task() {
-  local pr_json name existing viewer author head_repo head_url sha branch private
+  local pr_json name existing viewer author head_repo head_url sha branch private repo_label
   local author_name="" author_email="" message read=false
-  log "Reading $owner/$repo#$number with your gh login"
+  log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
   jq -e '.data.repository.pullRequest != null' >/dev/null <<<"$pr_json" ||
     die "pull request $owner/$repo#$number not found"
@@ -392,16 +446,30 @@ create_task() {
   fi
 
   name="$(dns_name "shepherd-${repo:0:30}-$number-${sha:0:7}")"
-  if [[ "$dry_run" != 1 ]] && kc -n "$namespace" get task "$name" >/dev/null 2>&1; then
-    existing="$(kc -n "$namespace" get task "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-    if [[ "$force" != 1 ]]; then
-      log "Task $namespace/$name already exists for this head (phase: ${existing:-unknown}); pass --force to run again"
-      task_name="$name"
-      return 0
+  repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
+  if [[ "$dry_run" != 1 ]]; then
+    existing="$(kc -n "$namespace" get tasks \
+      -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
+      jq -r --arg sha "$sha" '[.items[]
+        | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
+            or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
+        | "\(.metadata.name) \(.status.phase // "Pending")"] | first // ""')"
+    if [[ -z "$existing" ]] && kc -n "$namespace" get task "$name" >/dev/null 2>&1; then
+      existing="$name $(kc -n "$namespace" get task "$name" -o jsonpath='{.status.phase}')"
     fi
-    name="$(dns_name "${name:0:52}-$(date +%s)")"
+    if [[ -n "$existing" ]]; then
+      if [[ "$force" != 1 ]]; then
+        task_name="${existing%% *}"
+        existing="${existing#* }"
+        log "Task $namespace/$task_name already covers #$number at ${sha:0:12} (phase: ${existing:-Pending}); skipping"
+        created_task=0
+        return 0
+      fi
+      name="$(dns_name "${name:0:52}-$(date +%s)")"
+    fi
   fi
   task_name="$name"
+  created_task=1
 
   log "Creating Task $namespace/$name for $branch at ${sha:0:12}"
   jq --arg name "$name" --arg ns "$namespace" --arg agent "$agent" \
@@ -409,6 +477,7 @@ create_task() {
     --arg repo "$head_url" --arg sha "$sha" --arg branch "$branch" --arg secret "$token_secret" \
     --argjson read "$read" --arg author "$author_name" --arg email "$author_email" \
     --arg message "$message" --arg signing "$signing_key_secret" --arg number "$number" \
+    --arg repolabel "$repo_label" \
     --argjson bots "$(bots_json)" --argjson citext "$([[ "$ci_text" == 1 ]] && echo true || echo false)" \
     "$prompt_defs $task_jq" <<<"$pr_json" |
     if [[ "$dry_run" == 1 ]]; then jq .; else kc create -f - >/dev/null; fi
@@ -501,12 +570,12 @@ ensure_role_secrets() {
 
 create_monitor() {
   local repo_json viewer base author_name="" author_email="" name bots_json
-  log "Reading $owner/$repo with your gh login"
+  log "Reading $owner/$repo as you"
   # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
-  repo_json="$(gh api graphql -f query='query($owner: String!, $repo: String!) {
+  repo_json="$(gh_graphql 'query($owner: String!, $repo: String!) {
     viewer { login name databaseId }
     repository(owner: $owner, name: $repo) { nameWithOwner defaultBranchRef { name } } }' \
-    -F owner="$owner" -F repo="$repo")"
+    "$(jq -n --arg owner "$owner" --arg repo "$repo" '{owner: $owner, repo: $repo}')")"
   base="$(jq -r '.data.repository.defaultBranchRef.name // ""' <<<"$repo_json")"
   [[ -n "$base" ]] || die "repository $owner/$repo not found"
   viewer="$(jq -r '.data.viewer.login' <<<"$repo_json")"
@@ -572,6 +641,132 @@ your pull requests in $owner/$repo that you want shepherded, and
 EOF
 }
 
+mine_run() {
+  local list_json number rc created=0 skipped=0 failed=0
+  local -a numbers=()
+  log "Listing your open pull requests in $owner/$repo"
+  # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
+  list_json="$(gh_graphql 'query($q: String!) {
+    viewer { login }
+    search(query: $q, type: ISSUE, first: 100) { issueCount nodes { ... on PullRequest {
+      number isDraft author { login } repository { nameWithOwner } } } } }' \
+    "$(jq -n --arg q "repo:$owner/$repo is:pr is:open draft:false author:@me" '{q: $q}')")"
+  while IFS= read -r number; do
+    [[ -n "$number" ]] && numbers+=("$number")
+  done < <(jq -r --arg repo "$owner/$repo" '
+    .data.viewer.login as $me | .data.search.nodes[]
+    | select(.number != null and (.isDraft | not) and .author.login == $me
+        and (.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
+    | .number' <<<"$list_json")
+  log "Found ${#numbers[@]} open pull requests of yours"
+  if [[ "$(jq -r '.data.search.issueCount // 0' <<<"$list_json")" -gt 100 ]]; then
+    log "note: you have more than 100 open pull requests there; this run covers the first 100 GitHub returned"
+  fi
+  for number in "${numbers[@]+"${numbers[@]}"}"; do
+    set +e
+    (
+      set -e
+      created_task=0
+      create_task
+      [[ "$created_task" == 1 ]] || exit 3
+    )
+    rc=$?
+    set -e
+    case "$rc" in
+      0) created=$((created + 1)) ;;
+      3) skipped=$((skipped + 1)) ;;
+      *) failed=$((failed + 1)); log "could not shepherd #$number; see above" ;;
+    esac
+  done
+  log "Created $created Task(s), skipped $skipped head(s) that already have one, $failed failed"
+  [[ "$failed" == 0 ]]
+}
+
+create_cronjob() {
+  local name sa="pr-shepherd-cron" bot
+  local -a run_args
+  name="$(dns_name "shepherd-mine-${owner:0:16}-${repo:0:20}")"
+  run_args=(--mine "$owner/$repo" --namespace "$namespace" --token-secret "$token_secret"
+    --read-with-token "$read_with_token" --timeout "$timeout")
+  [[ -z "$commit_as" ]] || run_args+=(--commit-as "$commit_as")
+  [[ "$signoff" == 0 ]] || run_args+=(--signoff)
+  [[ -z "$signing_key_secret" ]] || run_args+=(--signing-key-secret "$signing_key_secret")
+  [[ "$ci_text" == 0 ]] || run_args+=(--ci-text)
+  for bot in "${bots[@]+"${bots[@]}"}"; do run_args+=(--bot "$bot"); done
+
+  log "Storing this script in ConfigMap $namespace/pr-shepherd-script"
+  kc -n "$namespace" create configmap pr-shepherd-script --from-file=shepherd.sh="$here/shepherd.sh" \
+    --dry-run=client -o json |
+    jq '.metadata.labels = {"app.kubernetes.io/part-of": "orka-run-as-yourself"}' |
+    apply_json
+
+  log "Creating ServiceAccount $namespace/$sa, allowed only to create and read Tasks"
+  jq -n --arg ns "$namespace" --arg sa "$sa" '
+    {"app.kubernetes.io/part-of": "orka-run-as-yourself"} as $labels |
+    {apiVersion: "v1", kind: "ServiceAccount",
+      metadata: {name: $sa, namespace: $ns, labels: $labels}, automountServiceAccountToken: false},
+    {apiVersion: "rbac.authorization.k8s.io/v1", kind: "Role",
+      metadata: {name: $sa, namespace: $ns, labels: $labels},
+      rules: [{apiGroups: ["core.orka.ai"], resources: ["tasks"], verbs: ["create", "get", "list"]}]},
+    {apiVersion: "rbac.authorization.k8s.io/v1", kind: "RoleBinding",
+      metadata: {name: $sa, namespace: $ns, labels: $labels},
+      roleRef: {apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: $sa},
+      subjects: [{kind: "ServiceAccount", name: $sa, namespace: $ns}]}' | apply_json
+
+  log "Creating CronJob $namespace/$name for your pull requests in $owner/$repo, schedule '$schedule'"
+  jq -n --arg name "$name" --arg ns "$namespace" --arg sa "$sa" --arg schedule "$schedule" \
+    --arg image "$cron_image" --arg secret "$token_secret" --arg api "$github_api_url" \
+    --argjson args "$(printf '%s\n' "${run_args[@]}" | jq -R . | jq -s .)" '{
+    apiVersion: "batch/v1", kind: "CronJob",
+    metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself"}},
+    spec: {
+      schedule: $schedule, concurrencyPolicy: "Forbid", startingDeadlineSeconds: 300,
+      successfulJobsHistoryLimit: 1, failedJobsHistoryLimit: 3,
+      jobTemplate: {spec: {
+        backoffLimit: 0, activeDeadlineSeconds: 600, ttlSecondsAfterFinished: 86400,
+        template: {
+          metadata: {labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself", "app.kubernetes.io/name": "pr-shepherd-cron"}},
+          spec: {
+            serviceAccountName: $sa, automountServiceAccountToken: true, restartPolicy: "Never",
+            securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532,
+              seccompProfile: {type: "RuntimeDefault"}},
+            containers: [{
+              name: "shepherd", image: $image, imagePullPolicy: "IfNotPresent",
+              command: ["bash", "/opt/shepherd/shepherd.sh"], args: $args,
+              env: [
+                {name: "SHEPHERD_GITHUB_TOKEN_FILE", value: "/var/run/secrets/github/token"},
+                {name: "SHEPHERD_GITHUB_API_URL", value: $api},
+                {name: "HOME", value: "/tmp"}],
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                capabilities: {drop: ["ALL"]}},
+              resources: {requests: {cpu: "10m", memory: "32Mi"}, limits: {memory: "256Mi"}},
+              volumeMounts: [
+                {name: "script", mountPath: "/opt/shepherd", readOnly: true},
+                {name: "github-token", mountPath: "/var/run/secrets/github", readOnly: true},
+                {name: "tmp", mountPath: "/tmp"}]
+            }],
+            volumes: [
+              {name: "script", configMap: {name: "pr-shepherd-script", defaultMode: 292}},
+              {name: "github-token", secret: {secretName: $secret, defaultMode: 288,
+                items: [{key: "token", path: "token"}]}},
+              {name: "tmp", emptyDir: {}}]
+          }
+        }
+      }}
+    }
+  }' | apply_json
+  [[ "$dry_run" == 1 ]] && return 0
+  cat >&2 <<EOF
+
+The CronJob runs on '$schedule' with your token and creates one Task per new
+head of your open pull requests in $owner/$repo. Run it now with:
+  kubectl -n $namespace create job --from=cronjob/$name $name-now
+Follow it with:
+  kubectl -n $namespace logs -l app.kubernetes.io/name=pr-shepherd-cron --tail=50
+  kubectl -n $namespace get tasks -l app.kubernetes.io/part-of=orka-run-as-yourself
+EOF
+}
+
 task_name=""
 task_phase=""
 summary=""
@@ -583,6 +778,23 @@ if [[ -n "$wait_only_task" ]]; then
   [[ -n "$pr_url" && "$pr_url" != "<no value>" ]] ||
     die "Task $namespace/$task_name not found, or not created by shepherd.sh"
   parse_url "$pr_url"
+elif [[ -n "$mine_repo" ]]; then
+  owner="${mine_repo%%/*}"
+  repo="${mine_repo#*/}"
+  if [[ -z "$token_file" ]]; then
+    if [[ "$dry_run" != 1 ]]; then
+      kc get namespace "$namespace" >/dev/null 2>&1 || die "namespace $namespace not found; run setup.sh first"
+      kc -n "$namespace" get secret "$token_secret" >/dev/null 2>&1 ||
+        die "Secret $namespace/$token_secret not found; run: gh auth token | ./setup.sh --only-token"
+    fi
+    ensure_agent
+  fi
+  if [[ -n "$schedule" ]]; then
+    create_cronjob
+  else
+    mine_run
+  fi
+  exit 0
 else
   parse_url "$target"
   if [[ "$dry_run" != 1 ]]; then

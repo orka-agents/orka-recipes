@@ -19,7 +19,7 @@ piece is Orka's own, and the agent never holds the token:
 | Agent | Orka's built-in Codex runtime, with a short PR-shepherd playbook as its instructions |
 | GitHub identity | Your token in a Kubernetes Secret, used only by Orka's clean-room publisher |
 | One run | An agent Task bound to the pull request's head commit |
-| On a schedule | A `RepositoryMonitor` for the pull requests you label `shepherd` |
+| On a schedule | A CronJob that runs as you and makes a Task for each new head of your open pull requests; or, for maintainers, a `RepositoryMonitor` for labelled pull requests |
 
 The agent edits a checkout. It has no token and no way to merge, approve,
 close, label or comment. When it finishes, Orka's publisher commits the change
@@ -153,19 +153,63 @@ still wait for a maintainer's approval.
 
 ## 3. On a schedule
 
+### All your own pull requests (the default)
+
+```bash
+./shepherd.sh --mine <owner>/<repo>                            # once, now
+./shepherd.sh --mine <owner>/<repo> --schedule '*/30 * * * *'  # on a schedule
+```
+
+`--mine` lists your open, non-draft pull requests in the repository, as you,
+and creates one one-off Task (step 2) for each head commit that has no Task
+yet, running or finished. A head is shepherded once: when you push a new
+commit, the next run picks it up, and a commit the shepherd pushed itself is
+not shepherded again, so the agent can't loop on its own work. It needs no label and no rights on
+the repository beyond your own pull requests, so it works as an outside
+contributor whose branches live on a fork.
+
+With `--schedule`, the script installs a Kubernetes CronJob in `orka-system`
+([`manifests/mine-cronjob.yaml`](manifests/mine-cronjob.yaml)) that runs the
+same `--mine` pass in the cluster:
+
+- Your token reaches only the Job's Pod, as a read-only file from
+  `github-as-me`. The script sends it to GitHub's API in a request header and
+  never puts it in an argument, a log line or a Task.
+- The Job runs as the `pr-shepherd-cron` ServiceAccount. Its Role allows only
+  `create`, `get` and `list` on Tasks in `orka-system`, with no other
+  namespaces and no cluster-wide rights. It can't read Secrets, but every Task
+  it creates pushes with your token, so treat the ServiceAccount, and anyone
+  who can run Pods or Jobs as it, like the token itself.
+- The script itself comes from the ConfigMap `pr-shepherd-script`. Run
+  `--schedule` again after you update `shepherd.sh`.
+- The image is the community `alpine/k8s` image, pinned by digest. Any image
+  with bash, curl, jq and kubectl works: set `SHEPHERD_CRON_IMAGE` when you run
+  `--schedule`.
+- The Pod needs to reach `api.github.com` and the Kubernetes API.
+
+Run it once without waiting for the schedule (the script prints the CronJob's
+name; `kubectl -n orka-system get cronjobs` lists it too):
+
+```bash
+kubectl -n orka-system create job --from=cronjob/<cronjob-name> shepherd-now
+kubectl -n orka-system logs job/shepherd-now
+```
+
+Rather keep the schedule on your own machine? A cron or launchd entry that runs
+`./shepherd.sh --mine <owner>/<repo>` does the same with your local `gh` login,
+as long as the machine is awake.
+
+### Labelled pull requests, for maintainers
+
 ```bash
 ./shepherd.sh --schedule '*/30 * * * *' https://github.com/<owner>/<repo>
 ```
 
-Then add the label `shepherd` to each of your pull requests you want looked
-after, and `shepherd:pause` to stop one.
-
-This creates a `RepositoryMonitor` ([`manifests/monitor.yaml`](manifests/monitor.yaml)),
-Orka's resource for scheduled pull request work, rather than a scheduled Task. A
-scheduled Task is a fixed template: it would start every run from the head
-commit you gave it, and its push would be refused once the branch moves. The
-monitor instead reads the repository on each tick, as you, and for each labelled
-pull request:
+If you can label pull requests in the repository, Orka's `RepositoryMonitor`
+([`manifests/monitor.yaml`](manifests/monitor.yaml)) does more than `--mine`.
+Add the label `shepherd` to each pull request you want looked after, and
+`shepherd:pause` to stop one. On each tick the monitor reads the repository as
+you, and for each labelled pull request it:
 
 - reviews the current head with the `pr-shepherd-reviewer` Agent, in a Task
   that can read the code but can't publish. The review stays in Orka; nothing
@@ -182,13 +226,17 @@ pull request:
 The label is the only filter: Orka 0.4.0 has no "opened by me" setting. Anyone
 who can label pull requests in the repository can put `shepherd` on someone
 else's, and Orka then works on it as you, pushing wherever your token can push.
-Use the schedule only in repositories where you trust everyone with triage
+Use the monitor only in repositories where you trust everyone with triage
 rights, and check the label list now and then.
 
 Orka keeps the monitor's four credential roles in separate Secrets, so the
 script copies `github-as-me` into `github-as-me-read`,
 `-publication-read`, `-push` and `-forge`. The monitor refuses the `copilot`
-runtime, so the scheduled form uses `codex` or `claude`.
+runtime, so it uses `codex` or `claude`.
+
+Neither form is a scheduled Orka Task. A scheduled Task is a fixed template: it
+would start every run from the head commit you gave it, and its push would be
+refused once the branch moves.
 
 ## Your GitHub identity
 
@@ -196,11 +244,12 @@ runtime, so the scheduled form uses `codex` or `claude`.
 when you signed in. With the default scopes (`repo`, `read:org`, `gist`; see
 `gh auth status`), it can read and write every repository you can, private ones
 included. Orka uses it only for the clone, push and API calls of each run, but
-anyone who can read Secrets in `orka-system` can use it for anything. Keep that
-namespace to yourself. For a narrower token, create a fine-grained personal
-access token for just the repositories you shepherd, with Contents and Pull
-requests read and write (and Checks and Commit statuses read for the scheduled
-form), and pipe that into `setup.sh` instead.
+anyone who can read Secrets in `orka-system`, create Pods, Jobs or Tasks there,
+exec into Pods there, or change the CronJob or its ConfigMap, can use it. Keep that namespace to
+yourself. For a narrower token, create a fine-grained personal access token for
+just the repositories you shepherd, with Contents and Pull requests read and
+write (and Checks and Commit statuses read for the monitor), and pipe that into
+`setup.sh` instead.
 
 **What appears under your name.**
 
@@ -209,15 +258,17 @@ form), and pipe that into `setup.sh` instead.
   links the commit to your account. `--commit-as 'Name <email>'` picks another
   identity, and `--commit-as orka` keeps Orka's `Orka Publisher`.
 - The summary comment, when you pass `--comment`.
-- On the schedule: repair commits, update-branch merge commits and replies on
-  bot threads.
+- With `--mine`, the same pushes for each of your pull requests.
+- With the monitor: repair commits, update-branch merge commits and replies on
+  review threads.
 - CI runs those pushes start.
 
 **What the agent sees.** Not the token. The runtime Pod gets a checkout without
 Git credentials, and no GitHub Secret is mounted into it. Orka's
 Workspace/Publisher asks Orka's credential broker for the token for each clone,
-push and check it makes, and the broker gives it to nothing else. The token
-never enters the agent's processes, the Task's status or the logs.
+push and check it makes, and the broker gives it to nothing else. The `--mine`
+CronJob's Pod also holds it, to list your pull requests. The token never enters
+the agent's processes, a Task, or the logs.
 
 The network boundaries around that rely on NetworkPolicy: Orka's policies keep
 the runtime Pod off the internet, and the recipe's policy keeps other Pods away
@@ -240,7 +291,7 @@ with and fails with `CredentialBlocked` if the Secret changes under it.
 **Revoking it.**
 
 1. Stop Orka using it:
-   `kubectl -n orka-system delete secret -l app.kubernetes.io/part-of=orka-run-as-yourself`.
+   `kubectl -n orka-system delete cronjobs,secrets -l app.kubernetes.io/part-of=orka-run-as-yourself`.
 2. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, GitHub
    CLI, Revoke. That revokes every GitHub CLI token on your account, so run
    `gh auth login` again on your machines. A fine-grained token can be revoked
@@ -320,9 +371,12 @@ can read and edit code but can't build it or run tests. Give it a toolbox
   included; annotations are, with their messages only under `--ci-text`, because
   CI output can contain secrets that would end up in the Task spec and the model
   provider's hands.
-- **Your PRs, by label.** The schedule has no "authored by me" filter. It works
-  on labelled pull requests, so you need the rights to label them, and so does
-  anyone else who can opt a pull request in under your name.
+- **One run per head.** `--mine` shepherds each head commit once. A run that
+  ended without fixing everything isn't retried until the head changes; use
+  `shepherd.sh --force <pull-request-url>` for another go.
+- **The monitor works by label.** It has no "authored by me" filter, so you need
+  the rights to label, and anyone else who can label can opt a pull request in
+  under your name. `--mine` has neither problem.
 - **Unhelpful errors for a refused token.** A refused clone shows as
   `WorkspaceUnsupported` after a few minutes of retries, and a refused push as
   `DeliveryConflict` with the branch unchanged.
@@ -345,13 +399,16 @@ App installation tokens per publisher operation.
 | `WorkspaceUnsupported`: resolve source workspace | The clone was refused: a private repository read without a token, or a revoked token. |
 | `DeliveryConflict`, remote branch unchanged | The push was refused (token revoked, or no write access to the head repository), or the branch moved during the run. Run `shepherd.sh` again for the new head. |
 | `CredentialBlocked` | The Secret changed or disappeared during the run. |
+| CronJob run fails | `kubectl -n orka-system logs job/<job>`. "the GitHub API refused the request" means the token in `github-as-me` is invalid or can't reach GitHub. |
 | Monitor `RunFailed` with 401 | The token in `github-as-me-*` is invalid; refresh with `setup.sh --only-token`. |
 | Monitor `UnsupportedReviewerAgent` or `UnsupportedRepairerAgent` | Use `--runtime codex` or `claude` with `--schedule`. |
 
 ## Clean up
 
 ```bash
-kubectl -n orka-system delete repositorymonitors,tasks,agents,configmaps,secrets \
+kubectl -n orka-system delete cronjobs,repositorymonitors,tasks,agents,configmaps,secrets \
+  -l app.kubernetes.io/part-of=orka-run-as-yourself
+kubectl -n orka-system delete serviceaccounts,roles,rolebindings \
   -l app.kubernetes.io/part-of=orka-run-as-yourself
 helm uninstall orka -n orka-system
 kubectl delete namespace vekil-system
@@ -365,9 +422,10 @@ revoke the tokens as above.
 | File | Purpose |
 | --- | --- |
 | [`setup.sh`](setup.sh) | Installs Vekil and Orka, stores your token |
-| [`shepherd.sh`](shepherd.sh) | One run for a pull request, or the scheduled form |
+| [`shepherd.sh`](shepherd.sh) | One run for a pull request, all of yours with `--mine`, or a schedule |
 | [`playbook.md`](playbook.md) | The agent's instructions |
 | [`manifests/vekil.yaml`](manifests/vekil.yaml) | Vekil Deployment, Service, volume and ingress policy |
 | [`manifests/agent.yaml`](manifests/agent.yaml) | The `pr-shepherd` Agent |
 | [`manifests/task.yaml`](manifests/task.yaml) | An annotated one-off Task |
-| [`manifests/monitor.yaml`](manifests/monitor.yaml) | The scheduled form |
+| [`manifests/mine-cronjob.yaml`](manifests/mine-cronjob.yaml) | The `--mine` schedule: CronJob, ServiceAccount and Role |
+| [`manifests/monitor.yaml`](manifests/monitor.yaml) | The labelled schedule for maintainers |
