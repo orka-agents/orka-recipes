@@ -1,0 +1,81 @@
+# Scheduled shepherd for every open pull request in one repository that
+# carries the label "shepherd". shepherd.sh --schedule creates the same
+# objects, including the four Secrets below as copies of github-as-me:
+# RepositoryMonitor refuses to use one Secret for two roles.
+apiVersion: core.orka.ai/v1alpha1
+kind: Agent
+metadata:
+  name: pr-shepherd-reviewer
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  model:
+    name: gpt-5.3-codex
+  systemPrompt:
+    inline: |
+      Review the exact pull request head you are given for correctness, tests,
+      security and maintainability. Do not edit files. Reply only with the
+      structured review result the task asks for.
+  runtime:
+    # RepositoryMonitor accepts claude, codex or opencode reviewers, and
+    # claude or codex repairers; it refuses copilot for both.
+    type: codex
+    defaultMaxTurns: 50
+    defaultAllowBash: true
+---
+apiVersion: core.orka.ai/v1alpha1
+kind: RepositoryMonitor
+metadata:
+  name: shepherd-project
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  provider: github
+  repoURL: https://github.com/example/project
+  branch: main
+  schedule: "*/30 * * * *"
+  readCredentialRef:
+    name: github-as-me-read
+  publicationReadCredentialRef:
+    name: github-as-me-publication-read
+  publicationCredentialRef:
+    name: github-as-me-push
+  forgeCredentialRef:
+    name: github-as-me-forge
+  commit:
+    authorName: Your Name
+    authorEmail: 12345+your-login@users.noreply.github.com
+    # signOff: true
+  targets:
+    pullRequests:
+      enabled: true
+      includeDrafts: false
+      includeLabels: [shepherd]
+      maxPerRun: 10
+  agents:
+    reviewer:
+      name: pr-shepherd-reviewer
+    repairer:
+      name: pr-shepherd
+  review:
+    event: COMMENT
+    publish:
+      enabled: false
+  repair:
+    enabled: true
+    includeLabels: [shepherd]
+    maxRepairsPerPR: 3
+    maxRepairsPerHead: 1
+    allowForkPullRequests: true
+    updateBranchStrategy: merge
+    externalComments:
+      enabled: true
+      requireAuthorPermission: write
+      allowedBots: []
+      replyOnFix: true
+      resolveBots: false
+      resolveOnFix: false
+  policy:
+    pauseLabels: ["shepherd:pause"]

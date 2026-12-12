@@ -1,0 +1,32 @@
+# The PR shepherd Agent. shepherd.sh creates the same objects; apply this file
+# yourself only if you are not using the script:
+#
+#   kubectl -n orka-system create configmap pr-shepherd-playbook \
+#     --from-file=playbook.md=playbook.md
+#   kubectl -n orka-system apply -f manifests/agent.yaml
+#
+# The instructions come from the ConfigMap, so bringing your own skill file is
+# a matter of putting it in that ConfigMap under the key playbook.md.
+apiVersion: core.orka.ai/v1alpha1
+kind: Agent
+metadata:
+  name: pr-shepherd
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  model:
+    # Any model your gateway lists for the Responses API (see /v1/models).
+    name: gpt-5.3-codex
+  systemPrompt:
+    configMapRef:
+      name: pr-shepherd-playbook
+      key: playbook.md
+  runtime:
+    # Codex CLI, pointed at Vekil through Orka's provider proxy. For Claude
+    # models on your plan use type: claude, a Claude model name, and
+    # defaultAllowedTools: [Read, Glob, Grep, Edit, Write, Bash].
+    type: codex
+    defaultMaxTurns: 80
+    # Codex always has a shell, and its write sessions take no tool allowlist.
+    defaultAllowBash: true

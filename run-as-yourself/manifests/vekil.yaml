@@ -1,0 +1,156 @@
+# Vekil, the model gateway in front of your own GitHub Copilot plan.
+#
+# With no providers file, Vekil uses GitHub Copilot as its only upstream. On
+# first start it runs GitHub's device-code sign-in and prints the code in its
+# log; you complete it in a browser. The Copilot credential it receives is kept
+# on the vekil-auth volume so a Pod restart does not ask you to sign in again.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vekil-system
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vekil-auth
+  namespace: vekil-system
+  labels:
+    app.kubernetes.io/name: vekil
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vekil
+  namespace: vekil-system
+  labels:
+    app.kubernetes.io/name: vekil
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vekil
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vekil
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vekil
+          image: ghcr.io/sozercan/vekil:v0.17.0@sha256:aad77d9e87798ffc50ed6c4c95242c31ebe746ed18a75f30e1699d292506b31c
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "1337"
+            - name: HOME
+              value: /home/nonroot
+            - name: TOKEN_DIR
+              value: /home/nonroot/.config/vekil
+          ports:
+            - name: http
+              containerPort: 1337
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 18
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 12
+            failureThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: auth
+              mountPath: /home/nonroot/.config/vekil
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: auth
+          persistentVolumeClaim:
+            claimName: vekil-auth
+        - name: tmp
+          emptyDir: {}
+---
+# A numeric targetPort lets Orka's Helm chart derive the provider proxy's
+# egress rule from this Service on its own.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vekil
+  namespace: vekil-system
+  labels:
+    app.kubernetes.io/name: vekil
+spec:
+  selector:
+    app.kubernetes.io/name: vekil
+  ports:
+    - name: http
+      port: 1337
+      targetPort: 1337
+      protocol: TCP
+---
+# Only Orka's provider auth proxy may call Vekil, on clusters that enforce
+# NetworkPolicy. Vekil itself has no authentication, so without enforcement any
+# Pod in the cluster can use your Copilot plan through it. Change orka-system
+# below if you install Orka in another namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-orka-provider-proxy
+  namespace: vekil-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vekil
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: orka-system
+          podSelector:
+            matchLabels:
+              orka.ai/network-role: provider-auth-proxy
+      ports:
+        - protocol: TCP
+          port: 1337

@@ -1,0 +1,52 @@
+# One shepherd run for one pull request. shepherd.sh fills this in from the
+# pull request for you; the values below show a pull request from a fork:
+#
+#   base:  github.com/example/project, branch main
+#   head:  github.com/your-login/project, branch fix-parser at 0123abc...
+#
+# The publisher pushes one commit to the head branch with the token in
+# github-as-me, and only if the branch is still at expectedRemoteSHA.
+apiVersion: core.orka.ai/v1alpha1
+kind: Task
+metadata:
+  name: shepherd-project-42-0123abc
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  type: agent
+  agentRef:
+    name: pr-shepherd
+  timeout: 45m
+  prompt: |
+    Shepherd pull request https://github.com/example/project/pull/42 ...
+    (shepherd.sh writes the pull request report here: failing checks, bot
+    threads and reviews, and whether the branch is behind or conflicting.)
+  workspace:
+    intent: write
+    # The head commit to start from. For a private repository add
+    # readCredentialRef: {name: github-as-me}.
+    gitRepo: https://github.com/your-login/project.git
+    ref: 0123abc0123abc0123abc0123abc0123abc0123a
+    # Where the result goes: the pull request's head branch.
+    publicationGitRepo: https://github.com/your-login/project.git
+    pushBranch: fix-parser
+    expectedRemoteSHA: 0123abc0123abc0123abc0123abc0123abc0123a
+    # For a private repository add publicationReadCredentialRef: {name: github-as-me}.
+    publicationCredentialRef:
+      name: github-as-me
+    # Commit as yourself. Optional: a DCO sign-off line in the message, and an
+    # SSH signing key registered on your GitHub account.
+    commitAuthorName: Your Name
+    commitAuthorEmail: 12345+your-login@users.noreply.github.com
+    commitMessage: |
+      Address CI and bot review feedback
+
+      Prepared by an Orka agent Task.
+    # commitSigningCredentialRef:
+    #   name: github-ssh-signing
+    #   key: signingKey
+    denyRepositoryControlPaths: true
+    rejectSecretLikeContent: true
+    rejectBinaryFiles: true
+    maxChangedFiles: 50
