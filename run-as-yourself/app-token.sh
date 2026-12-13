@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Sign in as a GitHub App you own, so Orka's actions show your avatar with the
-# App's badge. Runs GitHub's device flow, stores the user access token in the
-# same Secret the other modes use, and keeps it fresh with a CronJob.
+# Sign Orka in to GitHub as you with GitHub's device flow, and store the token
+# in the Secret the other modes use.
 #
-#   ./app-token.sh --client-id Iv23liExampleClientId
+#   ./app-token.sh --oauth            # the shared OAuth App (setup.sh's default)
+#   ./app-token.sh                    # the shared GitHub App, for the App badge
+#   ./app-token.sh --client-id Iv23liExampleClientId   # your own GitHub App
 #
-# Run ./app-token.sh --help for the options. setup.sh --github-app-client-id
-# runs this after installing Orka.
+# The OAuth token does not expire. A GitHub App token expires after 8 hours, so
+# that mode also installs a CronJob that renews it.
+#
+# Run ./app-token.sh --help for the options. setup.sh runs this after installing
+# Orka (setup.sh --github-app-client-id for the App mode).
 set -euo pipefail
 { set +x; } 2>/dev/null
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+default_oauth_client_id="Ov23liCRbY0Tpu8QbrHg"
+default_app_client_id="Iv23ct0jClrtBOvE3SWX"
 client_id=""
+oauth=0
+want_private=0
+want_workflow=0
 namespace="orka-system"
 token_secret="github-as-me"
 refresh_secret=""
@@ -28,20 +37,36 @@ roles=(read publication-read push forge)
 
 usage() {
   cat <<'EOF'
-Usage: ./app-token.sh --client-id ID [options]
+Usage: ./app-token.sh [--oauth] [options]
 
-Signs you in to your own GitHub App with the device flow. It prints one link
-with the code filled in, waits while you approve in a browser, and then stores
-the user access token (ghu_...) in the Secret github-as-me, key token, in
-orka-system, plus the copies the scheduled shepherd uses if they exist. Only the
-client ID is needed; the App's client secret is never used.
+Signs you in with GitHub's device flow. It prints one link with the code filled
+in, waits while you approve in a browser, and then stores the token in the
+Secret github-as-me, key token, in orka-system, plus the copies the scheduled
+shepherd uses if they exist. Only the client ID is needed; no client secret is
+ever used.
 
+With --oauth it signs in to the shared OAuth App "Orka Assist" (or your own
+OAuth App with --client-id). The token acts as you, does not expire, and is
+limited to the scopes you approve: public_repo by default, plus repo with
+--private and workflow with --workflow. Nothing is renewed.
+
+Without --oauth it signs in to a GitHub App, so Orka's actions show your avatar
+with the App's badge: the shared App by default, or your own with --client-id.
 If the App's user tokens expire (the default), it also stores the refresh token
 in the Secret github-as-me-refresh and installs a CronJob that renews the access
 token before it expires. The CronJob can read and update only those Secrets.
 
+Only enter a code that you started yourself, by running this script. Never enter
+a code that someone else sends you.
+
 Options:
-  --client-id ID        the App's Client ID, from its settings page (required)
+  --oauth               sign in to an OAuth App instead of a GitHub App
+  --private             with --oauth, also allow private repositories (scope repo)
+  --workflow            with --oauth, also allow changing .github/workflows
+                        files (scope workflow)
+  --client-id ID        the Client ID to use, from the App's settings page. The
+                        default is the shared OAuth App with --oauth and the
+                        shared GitHub App otherwise
   --namespace NS        namespace of Orka and the Secrets (default: orka-system)
   --token-secret NAME   Secret that holds the token (default: github-as-me)
   --context NAME        kubectl context (default: the current context)
@@ -61,6 +86,9 @@ log() { printf '==> %s\n' "$*" >&2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --client-id) client_id="${2:?--client-id needs a value}"; shift 2 ;;
+    --oauth) oauth=1; shift ;;
+    --private) want_private=1; shift ;;
+    --workflow) want_workflow=1; shift ;;
     --namespace) namespace="${2:?--namespace needs a value}"; shift 2 ;;
     --token-secret) token_secret="${2:?--token-secret needs a name}"; shift 2 ;;
     --context) context="${2:?--context needs a value}"; shift 2 ;;
@@ -71,8 +99,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$client_id" ]] || die "--client-id is required (the App's Client ID, not its App ID)"
-[[ "$client_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "--client-id must be the App's Client ID"
+if [[ -z "$client_id" ]]; then
+  if [[ "$oauth" == 1 ]]; then client_id="$default_oauth_client_id"; else client_id="$default_app_client_id"; fi
+fi
+[[ "$oauth" == 1 || ( "$want_private" == 0 && "$want_workflow" == 0 ) ]] || die "--private and --workflow need --oauth"
+scope=""
+if [[ "$oauth" == 1 ]]; then
+  scope="public_repo"
+  [[ "$want_private" == 0 ]] || scope+=" repo"
+  [[ "$want_workflow" == 0 ]] || scope+=" workflow"
+fi
+[[ "$client_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "--client-id must be a Client ID, not an App ID"
 [[ "$namespace" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "--namespace must be a Kubernetes namespace name"
 [[ "$token_secret" =~ ^[a-z0-9]([-a-z0-9.]{0,200}[a-z0-9])?$ ]] || die "--token-secret must be a Kubernetes Secret name"
 [[ "$sleep_scale" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "APP_TOKEN_SLEEP_SCALE must be a number"
@@ -186,10 +223,10 @@ token_reply_ok() {
 
 device_login() {
   local reply device_code user_code verify_uri interval deadline now error next token_reply expires
-  reply="$(form "client_id=$client_id" | oauth_post /login/device/code)" ||
+  reply="$(form "client_id=$client_id" ${scope:+"scope=$scope"} | oauth_post /login/device/code)" ||
     die "could not reach $github_url to start the device flow"
   if [[ -n "$(jq -r '.error // empty' <<<"$reply")" ]]; then
-    die "GitHub refused the device flow: $(jq -r '.error + ": " + (.error_description // "")' <<<"$reply"). Check the Client ID and that Enable Device Flow is ticked in the App's settings."
+    die "GitHub refused the device flow: $(jq -r '.error + ": " + (.error_description // "")' <<<"$reply"). Check the Client ID and that Enable Device Flow is ticked in the App's settings, or try again in a few minutes."
   fi
   device_code="$(jq -r '.device_code // empty' <<<"$reply")"
   user_code="$(jq -r '.user_code // empty' <<<"$reply")"
@@ -202,7 +239,23 @@ device_login() {
     die "GitHub's device flow reply was not understood"
   [[ "$user_code" =~ ^[A-Za-z0-9-]+$ ]] || die "GitHub's device flow reply was not understood"
 
-  cat >&2 <<EOF
+  if [[ "$oauth" == 1 ]]; then
+    cat >&2 <<EOF
+
+  Sign Orka in to GitHub as you. Open this link in a browser signed in to the
+  GitHub account whose pull requests Orka should work on, check the consent
+  screen, and approve:
+
+    $verify_uri?user_code=$user_code
+
+  If the code is not filled in, open $verify_uri and enter $user_code.
+  Only enter a code that you started yourself; never one that someone else sends.
+  The consent screen asks for: $scope. Waiting for you to approve (the code
+  expires in a few minutes)...
+
+EOF
+  else
+    cat >&2 <<EOF
 
   Sign in to your GitHub App. Open this link in a browser signed in to the
   account that owns the App and the repositories, then approve:
@@ -210,9 +263,11 @@ device_login() {
     $verify_uri?user_code=$user_code
 
   If the code is not filled in, open $verify_uri and enter $user_code.
+  Only enter a code that you started yourself; never one that someone else sends.
   Waiting for you to approve (the code expires in a few minutes)...
 
 EOF
+  fi
 
   while :; do
     nap "$interval"
@@ -244,12 +299,16 @@ EOF
 
 # Check what the new token reaches, without printing it.
 verify_token() {
-  local token="$1" user installs
+  local token="$1" granted="${2:-}" user installs
   user="$(printf 'Authorization: Bearer %s\n' "$token" |
     curl -sS --max-time 30 -H @- -H 'Accept: application/vnd.github+json' "$api_url/user" 2>/dev/null |
     jq -r '.login // empty' 2>/dev/null || true)"
   if [[ -z "$user" ]]; then
     log "warning: could not check the token against $api_url/user"
+    return 0
+  fi
+  if [[ "$oauth" == 1 ]]; then
+    log "Signed in as $user${granted:+, scopes: $granted}"
     return 0
   fi
   installs="$(printf 'Authorization: Bearer %s\n' "$token" |
@@ -313,18 +372,41 @@ refresh_once() {
   log "Renewed the access token in $namespace/$token_secret"
 }
 
+# A renewal job left from the App mode would write an App token back over an
+# OAuth token, so switching to OAuth removes it and the refresh Secret.
+drop_app_renewal() {
+  kc -n "$namespace" delete cronjob app-token-refresh --ignore-not-found >/dev/null 2>&1 ||
+    log "warning: could not check for the App renewal CronJob app-token-refresh; delete it if it exists"
+  kc -n "$namespace" delete secret "$refresh_secret" --ignore-not-found >/dev/null 2>&1 ||
+    log "warning: could not check for the Secret $refresh_secret; delete it if it exists"
+}
+
 login() {
-  local reply access refresh
+  local reply access refresh granted
   kc version --request-timeout=15s >/dev/null 2>&1 || die "cannot reach the cluster; check your kubectl context"
   kc get namespace "$namespace" >/dev/null 2>&1 || die "namespace $namespace does not exist; install Orka first"
   reply="$(device_login)"
   access="$(jq -r '.access_token' <<<"$reply")"
   refresh="$(jq -r '.refresh_token // empty' <<<"$reply")"
-  verify_token "$access"
+  granted="$(jq -r '.scope // ""' <<<"$reply")"
+  verify_token "$access" "$granted"
+  if [[ "$oauth" == 1 ]]; then
+    refresh=""
+    drop_app_renewal
+  fi
   log "Storing the token in Secret $namespace/$token_secret"
   store_tokens "$access" "$refresh" "$(jq -r '.expires_in // 28800' <<<"$reply")" \
     "$(jq -r '.refresh_token_expires_in // 15897600' <<<"$reply")"
   access=""
+  if [[ "$oauth" == 1 ]]; then
+    log "An OAuth token does not expire, so nothing is renewed. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, Orka Assist."
+    cat >&2 <<EOF
+
+Done. Orka now acts as you. Next:
+  ./shepherd.sh https://github.com/<owner>/<repo>/pull/<number>
+EOF
+    return 0
+  fi
   if [[ -z "$refresh" ]]; then
     log "This App's user tokens do not expire, so there is nothing to renew. GitHub is ending that option for new Apps; leave Expire user authorization tokens ticked."
   elif [[ "$install_cronjob" == 1 ]]; then
@@ -340,6 +422,7 @@ EOF
 }
 
 if [[ "$mode" == "refresh" ]]; then
+  [[ "$oauth" == 0 ]] || die "an OAuth token does not expire; there is nothing to refresh"
   refresh_once
 else
   exec </dev/null
