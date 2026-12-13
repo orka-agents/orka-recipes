@@ -5,6 +5,7 @@
 #
 # Run ./setup.sh --help for the options.
 set -euo pipefail
+{ set +x; } 2>/dev/null
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -23,6 +24,8 @@ wait_login=1
 login_timeout="15m"
 values_files=()
 github_token=""
+app_client_id=""
+app_refresh=1
 
 usage() {
   cat <<'EOF'
@@ -43,6 +46,11 @@ Options:
   --gateway-url URL     use this model gateway instead of installing Vekil
   --token-secret NAME   Secret that holds the token (default: github-as-me)
   --only-token          only create or refresh the token Secret
+  --github-app-client-id ID
+                        sign in to your own GitHub App with the device flow
+                        instead of reading a token, so Orka's actions show your
+                        avatar with the App's badge (see app-token.sh)
+  --no-app-refresh      with --github-app-client-id, skip the renewal CronJob
   --no-token            do not read a token
   --no-wait             do not wait for the Vekil sign-in to finish
   -h, --help            show this help
@@ -66,6 +74,8 @@ while [[ $# -gt 0 ]]; do
     --token-secret) token_secret="${2:?--token-secret needs a name}"; shift 2 ;;
     --only-token) install_orka=0; install_vekil=0; wait_login=0; shift ;;
     --no-token) read_token=0; shift ;;
+    --github-app-client-id) app_client_id="${2:?--github-app-client-id needs the Client ID of your App}"; read_token=0; shift 2 ;;
+    --no-app-refresh) app_refresh=0; shift ;;
     --no-wait) wait_login=0; shift ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
@@ -217,6 +227,14 @@ fi
 if [[ "$install_orka" == 1 ]]; then
   [[ -n "$gateway_url" ]] || die "no model gateway; pass --gateway-url or let setup.sh install Vekil"
   deploy_orka
+fi
+
+if [[ -n "$app_client_id" ]]; then
+  kc get namespace "$orka_namespace" >/dev/null 2>&1 || die "namespace $orka_namespace does not exist; install Orka first"
+  app_args=(--client-id "$app_client_id" --namespace "$orka_namespace" --token-secret "$token_secret")
+  [[ -z "$context" ]] || app_args+=(--context "$context")
+  [[ "$app_refresh" == 1 ]] || app_args+=(--no-refresh-cronjob)
+  bash "$here/app-token.sh" "${app_args[@]}"
 fi
 
 if [[ "$read_token" == 1 ]]; then

@@ -7,6 +7,7 @@
 #
 # Run ./shepherd.sh --help for the options.
 set -euo pipefail
+{ set +x; } 2>/dev/null
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

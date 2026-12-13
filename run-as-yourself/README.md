@@ -39,6 +39,9 @@ delete their CronJob or monitor:
 kubectl -n orka-system delete cronjobs,repositorymonitors -l app.kubernetes.io/part-of=orka-run-as-yourself
 ```
 
+Want Orka's actions to carry your avatar with an App badge instead? See
+[Show Orka's actions with an App badge](#show-orkas-actions-with-an-app-badge).
+
 To clean up a kind cluster, run `kind delete cluster`; on another cluster, see
 [Clean up](#clean-up). Then revoke the GitHub CLI token and Vekil's Copilot
 sign-in, as "Revoking it" under [Your GitHub identity](#your-github-identity)
@@ -327,7 +330,8 @@ push. `--read-with-token always` changes that.
 doesn't expire on a timer, but it stops working if you revoke it or don't use it
 for a year. Then clones and pushes fail; store a new one with
 `gh auth token | ./setup.sh --only-token`, which also refreshes the scheduled
-form's copies. Do it between runs: each run is pinned to the Secret it started
+form's copies. (An App token is the exception: it is renewed for you; see
+[below](#show-orkas-actions-with-an-app-badge).) Do it between runs: each run is pinned to the Secret it started
 with and fails with `CredentialBlocked` if the Secret changes under it.
 
 **Revoking it.**
@@ -343,6 +347,152 @@ with and fails with `CredentialBlocked` if the Secret changes under it.
    under Settings, Applications.
 4. If you set up commit signing, delete the signing key from your account
    under Settings, SSH and GPG keys.
+
+## Show Orka's actions with an App badge
+
+By default every action Orka takes looks like you typed it. With your own GitHub
+App, GitHub shows your avatar with the App's badge on the actions Orka takes
+through the API, so it is visible which ones came from Orka. This is optional;
+the default keeps working, and you can switch back at any time.
+
+GitHub's documentation describes the badge: when an App acts for a user with a
+user access token, "the GitHub UI will show the user's avatar photo along with
+the app's identicon badge"
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)).
+Expect it on comments, review-thread replies and pull requests Orka creates. The
+documentation does not say how GitHub labels a `git push` or the commits in it,
+so check that on your first run.
+
+**The limit: the App must be installed on the account that owns the repository.**
+A user access token reaches only what you can access, within the permissions
+the App has, and only where the App is installed
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)).
+Your own repositories and your forks qualify, because you can install your own
+App on your own account. A repository owned by an organization or another user
+needs that owner to install the App. Until they do, calls there fail with
+`Resource not accessible by integration`.
+
+**The fallback.** For a repository where the App is not installed, use the
+default mode. First delete the renewal job, or it writes the App token back:
+`kubectl -n orka-system delete cronjob app-token-refresh`. Then run
+`gh auth token | ./setup.sh --only-token`, which replaces the App token in
+`github-as-me` and the shepherd's copies. Run `app-token.sh` again to return to
+the App.
+
+### 1. Create the App
+
+In GitHub, open your profile picture, Settings, Developer settings, GitHub Apps,
+New GitHub App
+([docs](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)).
+Then:
+
+- **GitHub App name** and **Homepage URL**: anything; the name is shown on the
+  badge.
+- **Callback URL**: leave empty. The device flow does not use it.
+- **Expire user authorization tokens**: leave ticked. Tokens then last 8 hours
+  and renew automatically (see below). GitHub stops allowing new Apps to turn
+  expiry off from 5 January 2027.
+- **Enable Device Flow**: tick it
+  ([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)).
+- **Webhook, Active**: untick; Orka does not need webhooks from the App.
+- **Permissions**, repository permissions, at the least (the exact mapping is in
+  GitHub's
+  [permissions reference](https://docs.github.com/en/rest/overview/permissions-required-for-github-apps)):
+
+  | Permission | Access | For |
+  | --- | --- | --- |
+  | Contents | Read and write | clone, and push to a branch |
+  | Pull requests | Read and write | open a pull request, comment, reply to review threads, resolve them |
+  | Checks | Read | check runs for the pull request head |
+  | Commit statuses | Read | commit statuses |
+  | Issues | Read and write | only for the labelled monitor (issue comments and labels) |
+  | Actions | Read | only for the monitor (workflow runs and logs) |
+  | Workflows | Read and write | only if a push may change files under `.github/workflows`. |
+
+  GitHub's page on choosing permissions says to request Contents for HTTP-based
+  Git access, and Workflows to access or edit files in `.github/workflows`. It
+  does not say which permission resolving a review thread needs; Pull requests
+  write is the expected one, and the first run will show.
+- **Where can this GitHub App be installed**: Only on this account.
+
+Click Create GitHub App. Copy the **Client ID** from the App's settings page (it
+is not the App ID). You do not need a client secret, a private key or a webhook.
+
+GitHub also lets you create an App from a
+[manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest),
+but that flow needs a web page of yours to receive the redirect, so the form
+above is shorter for one App.
+
+### 2. Install it on your account
+
+On the App's settings page, open Install App, choose your account, and select the
+repositories Orka will work in
+([docs](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)).
+Select only the repositories you shepherd.
+
+### 3. Sign Orka in
+
+```bash
+./setup.sh --github-app-client-id <client-id>
+```
+
+on a fresh setup, or, with Orka already installed:
+
+```bash
+./app-token.sh --client-id <client-id>
+```
+
+Neither reads a token from stdin. `app-token.sh` runs GitHub's device flow with
+only the Client ID: it prints one link with the code filled in, such as
+`https://github.com/login/device?user_code=ABCD-1234`, and waits while you open
+it in a browser signed in to your account and approve. (The code in the link
+is a convenience GitHub's documentation does not describe; if the page asks for
+the code, the script prints it too.) It then stores the token in the same Secret
+as before, `github-as-me`, key `token`, and in the scheduled shepherd's copies if
+they exist, so `shepherd.sh` needs no change. It checks the token with GitHub and
+tells you which accounts have the App installed; if there are none, it says so.
+
+With `setup.sh`, the Vekil sign-in code appears too. Approve both.
+
+### How the token is renewed
+
+GitHub's user access tokens last 8 hours, and come with a refresh token that
+lasts 6 months and is replaced each time it is used. A token from the device
+flow refreshes with the Client ID alone
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)).
+`app-token.sh` therefore:
+
+- keeps the refresh token in its own Secret, `github-as-me-refresh`, which no
+  Task, Pod or the agent mounts;
+- installs the CronJob `app-token-refresh` ([`manifests/app-token-refresh.yaml`](manifests/app-token-refresh.yaml)),
+  which every 15 minutes checks the expiry and, within an hour of it, renews the
+  token. The CronJob's ServiceAccount can only get and update the Secrets named
+  in its Role: the token Secret, the refresh Secret, and the shepherd's four
+  copies. It cannot create or list Secrets, or touch anything else;
+- saves the new refresh token before it writes the new access token anywhere,
+  because the old one stops working at once. If a write fails in between, the
+  next run renews again and repairs it;
+- warns in the Job log when the refresh token has under 14 days left. Sign in
+  again with `app-token.sh` before it expires; after 6 months without renewal
+  the only way back is the device flow.
+
+A Task that is running when the token changes fails with `CredentialBlocked`,
+because each run is pinned to the Secret version it started with. Renewal happens
+about once every 7 hours, so start long runs after one.
+
+If the App's tokens do not expire, there is nothing to renew and no CronJob.
+`--no-refresh-cronjob` skips the CronJob; then renew by running
+`./app-token.sh --refresh --client-id <client-id>` before the 8 hours are up, or
+sign in again.
+
+### Revoking it
+
+1. `kubectl -n orka-system delete cronjob app-token-refresh` and delete the
+   Secrets `github-as-me` and `github-as-me-refresh` (and the copies, if you made
+   them).
+2. On GitHub, Settings, Applications, Authorized GitHub Apps, revoke the App.
+   Uninstall it under Installed GitHub Apps, or delete it under Developer
+   settings.
 
 ## Signed and signed-off commits
 
@@ -427,9 +577,10 @@ for that.
 ## What's next
 
 The manual Secret is the weak point: a broad, long-lived token that you paste in
-and replace yourself. A GitHub App sign-in that gives Orka short-lived tokens
-for just the repositories you choose would remove that step. Related work in
-Orka: [#1232](https://github.com/orka-agents/orka/issues/1232), minting GitHub
+and replace yourself. [Show Orka's actions with an App badge](#show-orkas-actions-with-an-app-badge)
+replaces it with a short-lived token for just the repositories you install your
+App on. A shared App that issues Orka short-lived tokens per operation would go
+further. Related work in Orka: [#1232](https://github.com/orka-agents/orka/issues/1232), minting GitHub
 App installation tokens per publisher operation.
 
 ## Troubleshooting
@@ -444,6 +595,9 @@ App installation tokens per publisher operation.
 | `CredentialBlocked` | The Secret changed or disappeared during the run. |
 | CronJob run fails | `kubectl -n orka-system logs job/<job>`. "the GitHub API refused the request" means the token in `github-as-me` is invalid or can't reach GitHub. |
 | Monitor `RunFailed` with 401 | The token in `github-as-me-*` is invalid; refresh with `setup.sh --only-token`. |
+| `app-token.sh` says GitHub refused the device flow | The Client ID is wrong (it is not the App ID), or Enable Device Flow is not ticked in the App's settings. |
+| `Resource not accessible by integration` | The App is not installed on the account that owns the repository, or lacks a permission from the table. |
+| Renewal Job fails with "no longer accepts the refresh token" | It expired or was used elsewhere; sign in again with `app-token.sh`. |
 | Monitor `UnsupportedReviewerAgent` or `UnsupportedRepairerAgent` | Use `--runtime codex` or `claude` with `--schedule`. |
 
 ## Clean up
@@ -465,6 +619,7 @@ revoke the tokens as above.
 | File | Purpose |
 | --- | --- |
 | [`setup.sh`](setup.sh) | Installs Vekil and Orka, stores your token |
+| [`app-token.sh`](app-token.sh) | Optional: signs in to your own GitHub App with the device flow and renews the token |
 | [`shepherd.sh`](shepherd.sh) | One run for a pull request, all of yours with `--mine`, or a schedule |
 | [`playbook.md`](playbook.md) | The agent's instructions |
 | [`manifests/vekil.yaml`](manifests/vekil.yaml) | Vekil Deployment, Service, volume and ingress policy |
@@ -472,3 +627,4 @@ revoke the tokens as above.
 | [`manifests/task.yaml`](manifests/task.yaml) | An annotated one-off Task |
 | [`manifests/mine-cronjob.yaml`](manifests/mine-cronjob.yaml) | The `--mine` schedule: CronJob, ServiceAccount and Role |
 | [`manifests/monitor.yaml`](manifests/monitor.yaml) | The labelled schedule for maintainers |
+| [`manifests/app-token-refresh.yaml`](manifests/app-token-refresh.yaml) | The App token renewal: CronJob, ServiceAccount and Role |

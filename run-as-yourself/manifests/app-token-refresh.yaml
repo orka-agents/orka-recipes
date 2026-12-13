@@ -1,0 +1,132 @@
+# Renews the GitHub App user access token that app-token.sh stored. app-token.sh
+# creates these objects for you, with your Client ID and namespace filled in:
+#
+#   kubectl -n orka-system create configmap app-token-script \
+#     --from-file=app-token.sh=app-token.sh
+#   kubectl -n orka-system label configmap app-token-script \
+#     app.kubernetes.io/part-of=orka-run-as-yourself
+#   kubectl apply -f manifests/app-token-refresh.yaml   # after setting the Client ID
+#
+# GitHub's user access tokens last 8 hours. Every 15 minutes this Job checks
+# the expiry kept in the refresh Secret, and within an hour of it trades the
+# refresh token for a new pair and writes both back. A device-flow token needs
+# no client secret to refresh. Each use of a refresh token replaces it, and the
+# new one is stored before the access token copies are.
+#
+# The ServiceAccount can get and update only the Secrets named below. A Task
+# that is running when the token changes fails with CredentialBlocked, because
+# each run is pinned to the Secret version it started with.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: app-token-refresh
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: app-token-refresh
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - github-as-me
+      - github-as-me-refresh
+      # The scheduled shepherd's copies, updated only if they exist.
+      - github-as-me-read
+      - github-as-me-publication-read
+      - github-as-me-push
+      - github-as-me-forge
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: app-token-refresh
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: app-token-refresh
+subjects:
+  - kind: ServiceAccount
+    name: app-token-refresh
+    namespace: orka-system
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: app-token-refresh
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: orka-run-as-yourself
+            app.kubernetes.io/name: app-token-refresh
+        spec:
+          serviceAccountName: app-token-refresh
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: refresh
+              # Any image with bash, curl, jq and kubectl works.
+              image: docker.io/alpine/k8s:1.36.7@sha256:43858221294d9744b8782bd5f7b11da782e9f635d3a7e07738800f8482a5a757
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/opt/app-token/app-token.sh"]
+              args: ["--refresh", "--client-id", "APP_CLIENT_ID_PLACEHOLDER",
+                     "--namespace", "orka-system", "--token-secret", "github-as-me"]
+              env:
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /opt/app-token
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: script
+              configMap:
+                name: app-token-script
+                defaultMode: 0444
+            - name: tmp
+              emptyDir: {}
