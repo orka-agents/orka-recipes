@@ -17,7 +17,9 @@ agent="pr-shepherd"
 reviewer="pr-shepherd-reviewer"
 runtime="codex"
 model=""
-playbook="$here/playbook.md"
+playbook=""
+shadow=0
+suspend=0
 token_secret="github-as-me"
 commit_as=""
 signoff=0
@@ -72,7 +74,8 @@ Options:
                             Tasks only; RepositoryMonitor refuses it)
   --model NAME              model your gateway lists (default: gpt-5.3-codex,
                             or claude-sonnet-4.6 with --runtime claude)
-  --playbook FILE           your own instructions or skill file (default: playbook.md)
+  --playbook FILE           your own instructions or skill file (default:
+                            playbook.md, or playbook-shadow.md with --shadow)
   --token-secret NAME       Secret with your GitHub token (default: github-as-me)
   --commit-as 'Name <email>'
                             commit identity (default: your GitHub name and
@@ -91,6 +94,11 @@ Options:
   --task NAME               with --wait, wait for this existing Task
   --comment                 with --wait, post the summary as one comment on
                             the pull request with your gh login
+  --shadow                  look only: review each pull request and plan the
+                            changes, but publish nothing. The Task gets a
+                            read-only checkout and no write credential; no
+                            commit, push, comment or label is made. Not for
+                            the labelled monitor form
   --timeout DURATION        Task timeout (default: 45m)
   --dry-run                 print the objects instead of creating them
 
@@ -100,6 +108,8 @@ Schedule options:
                             URL, create a RepositoryMonitor
   --label NAME              RepositoryMonitor opt-in label (default: shepherd)
   --update-strategy MODE    merge (default) or rebase for branches behind base
+  --suspend                 with --schedule, create the CronJob or monitor
+                            suspended, so nothing runs until you resume it
   -h, --help                show this help
 EOF
 }
@@ -126,6 +136,8 @@ while [[ $# -gt 0 ]]; do
     --wait) wait_task=1; shift ;;
     --task) wait_only_task="${2:?--task needs a Task name}"; shift 2 ;;
     --comment) post_comment=1; shift ;;
+    --shadow) shadow=1; shift ;;
+    --suspend) suspend=1; shift ;;
     --timeout) timeout="${2:?--timeout needs a value}"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --schedule) schedule="${2:?--schedule needs a cron expression}"; shift 2 ;;
@@ -151,6 +163,14 @@ elif [[ -n "$mine_repo" ]]; then
 else
   [[ -n "$target" ]] || { usage >&2; exit 2; }
 fi
+if [[ "$shadow" == 1 ]]; then
+  [[ "$post_comment" == 0 ]] || die "--shadow publishes nothing, so it cannot post a comment"
+  [[ -z "$schedule" || -n "$mine_repo" ]] || die "--shadow is not available for the labelled monitor, which repairs pull requests; use --mine"
+  agent="pr-shepherd-shadow"
+  [[ -n "$playbook" ]] || playbook="$here/playbook-shadow.md"
+fi
+[[ -n "$playbook" ]] || playbook="$here/playbook.md"
+[[ "$suspend" == 0 || -n "$schedule" ]] || die "--suspend needs --schedule"
 case "$runtime" in copilot | claude | codex) ;; *) die "--runtime must be codex, claude or copilot" ;; esac
 if [[ -z "$model" ]]; then
   if [[ "$runtime" == claude ]]; then model="claude-sonnet-4.6"; else model="gpt-5.3-codex"; fi
@@ -179,6 +199,9 @@ for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die "sha256sum or shasum is required"
+
+mode_name="live"; mode_prefix="shepherd"; task_kind=""
+if [[ "$shadow" == 1 ]]; then mode_name="shadow"; mode_prefix="shadow"; task_kind="shadow "; fi
 
 kc() {
   if [[ -n "$context" ]]; then kubectl --context "$context" "$@"; else kubectl "$@"; fi
@@ -366,7 +389,8 @@ def shepherd_prompt:
     ( if ($reviews | length) == 0 then "None." else
         ($reviews[-10:][] | "### \(.author.login) (\(.state))\n\(.body | quoted)") end ),
     "",
-    "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName | field(200)) as one commit."
+    (if $shadow then "Follow your PR shepherd shadow playbook. The checkout is read-only and nothing you do is published; describe the changes you would make."
+     else "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName | field(200)) as one commit." end)
   ] | join("\n");
 '
 
@@ -375,8 +399,9 @@ task_jq='{
   apiVersion: "core.orka.ai/v1alpha1", kind: "Task",
   metadata: {
     name: $name, namespace: $ns,
-    labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself", "orka-run-as-yourself/pr-number": $number,
-      "orka-run-as-yourself/head-sha": $sha, "orka-run-as-yourself/repo": $repolabel},
+    labels: ({"app.kubernetes.io/part-of": "orka-run-as-yourself", "orka-run-as-yourself/pr-number": $number,
+      "orka-run-as-yourself/head-sha": $sha, "orka-run-as-yourself/repo": $repolabel}
+      + (if $shadow then {"orka-run-as-yourself/mode": "shadow"} else {} end)),
     annotations: {"orka-run-as-yourself/pull-request": $url}
   },
   spec: {
@@ -384,7 +409,8 @@ task_jq='{
     agentRef: {name: $agent},
     prompt: shepherd_prompt,
     timeout: $timeout,
-    workspace: ({
+    workspace: (if $shadow then ({intent: "read", gitRepo: $repo, ref: $sha}
+      + (if $read then {readCredentialRef: {name: $secret}} else {} end)) else ({
       intent: "write",
       gitRepo: $repo,
       ref: $sha,
@@ -400,7 +426,7 @@ task_jq='{
     }
     + (if $read then {readCredentialRef: {name: $secret}, publicationReadCredentialRef: {name: $secret}} else {} end)
     + (if $author != "" then {commitAuthorName: $author, commitAuthorEmail: $email} else {} end)
-    + (if $signing != "" then {commitSigningCredentialRef: {name: $signing, key: "signingKey"}} else {} end))
+    + (if $signing != "" then {commitSigningCredentialRef: {name: $signing, key: "signingKey"}} else {} end)) end)
   }
 }'
 
@@ -442,7 +468,7 @@ create_task() {
   sha="$(jq -r '.data.repository.pullRequest.headRefOid' <<<"$pr_json")"
   branch="$(jq -r '.data.repository.pullRequest.headRefName' <<<"$pr_json")"
   private="$(jq -r '[.data.repository.isPrivate, .data.repository.pullRequest.headRepository.isPrivate] | any' <<<"$pr_json")"
-  if [[ "${head_repo%%/*}" != "$viewer" ]]; then
+  if [[ "$shadow" == 0 && "${head_repo%%/*}" != "$viewer" ]]; then
     log "note: the head branch is in $head_repo; the push needs your token to have write access there"
     if [[ "$(jq -r '.data.repository.pullRequest | .isCrossRepository and (.maintainerCanModify | not)' <<<"$pr_json")" == true ]]; then
       log "warning: the author has not allowed edits by maintainers, so the push will likely be refused"
@@ -454,21 +480,22 @@ create_task() {
     auto) [[ "$private" == true ]] && read=true ;;
   esac
 
-  commit_identity "$pr_json"
+  if [[ "$shadow" == 0 ]]; then commit_identity "$pr_json"; fi
   message=$'Address CI and bot review feedback\n\nPrepared by an Orka agent Task.\n'
-  if [[ "$signoff" == 1 ]]; then
+  if [[ "$signoff" == 1 && "$shadow" == 0 ]]; then
     [[ -n "$author_email" ]] || die "--signoff needs a commit identity; do not combine it with --commit-as orka"
     message+=$'\nSigned-off-by: '"$author_name <$author_email>"$'\n'
   fi
 
   pr_url="https://github.com/$owner/$repo/pull/$number"
-  name="$(dns_name "shepherd-${repo:0:20}-$number-${sha:0:7}-$(short_hash "$(lower "$owner/$repo")#$number@$sha")")"
+  name="$(dns_name "${mode_prefix}-${repo:0:20}-$number-${sha:0:7}-$(short_hash "$(lower "$owner/$repo")#$number@$sha")")"
   repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
   if [[ "$dry_run" != 1 ]]; then
     existing="$(kc -n "$namespace" get tasks \
       -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
-      jq -r --arg sha "$sha" --arg url "$pr_url" '[.items[]
+      jq -r --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" '[.items[]
         | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
+        | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)
         | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
             or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
         | "\(.metadata.name) \(.status.phase // "Pending")"] | first // ""')"
@@ -496,7 +523,7 @@ create_task() {
   task_name="$name"
   created_task=1
 
-  log "Creating Task $namespace/$name for $branch at ${sha:0:12}"
+  log "Creating ${task_kind}Task $namespace/$name for $branch at ${sha:0:12}"
   jq --arg name "$name" --arg ns "$namespace" --arg agent "$agent" \
     --arg timeout "$timeout" --arg url "$pr_url" \
     --arg repo "$head_url" --arg sha "$sha" --arg branch "$branch" --arg secret "$token_secret" \
@@ -504,6 +531,7 @@ create_task() {
     --arg message "$message" --arg signing "$signing_key_secret" --arg number "$number" \
     --arg repolabel "$repo_label" \
     --argjson bots "$(bots_json)" --argjson citext "$([[ "$ci_text" == 1 ]] && echo true || echo false)" \
+    --argjson shadow "$([[ "$shadow" == 1 ]] && echo true || echo false)" \
     "$prompt_defs $task_jq" <<<"$pr_json" |
     if [[ "$dry_run" == 1 ]]; then jq .; else kc create -f - >/dev/null; fi
 }
@@ -637,11 +665,12 @@ create_monitor() {
     --arg schedule "$schedule" --arg secret "$token_secret" --arg label "$label" --arg agent "$agent" \
     --arg reviewer "$reviewer" --arg author "$author_name" --arg email "$author_email" \
     --argjson signoff "$( [[ "$signoff" == 1 ]] && echo true || echo false)" --arg signing "$signing_key_secret" \
-    --arg strategy "$update_strategy" --argjson bots "$bots_json" '{
+    --arg strategy "$update_strategy" --argjson bots "$bots_json" \
+    --argjson suspend "$([[ "$suspend" == 1 ]] && echo true || echo false)" '{
       apiVersion: "core.orka.ai/v1alpha1", kind: "RepositoryMonitor",
       metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself"}},
       spec: {
-        provider: "github", repoURL: $url, branch: $base, schedule: $schedule,
+        provider: "github", repoURL: $url, branch: $base, schedule: $schedule, suspend: $suspend,
         readCredentialRef: {name: ($secret + "-read")},
         publicationReadCredentialRef: {name: ($secret + "-publication-read")},
         publicationCredentialRef: {name: ($secret + "-push")},
@@ -715,13 +744,14 @@ mine_run() {
 create_cronjob() {
   local name sa="pr-shepherd-cron" bot
   local -a run_args
-  name="$(dns_name "shepherd-mine-${owner:0:12}-${repo:0:16}-$(short_hash "$(lower "$owner/$repo")")")"
+  name="$(dns_name "${mode_prefix}-mine-${owner:0:12}-${repo:0:16}-$(short_hash "$(lower "$owner/$repo")")")"
   run_args=(--mine "$owner/$repo" --namespace "$namespace" --token-secret "$token_secret"
     --read-with-token "$read_with_token" --timeout "$timeout")
   [[ -z "$commit_as" ]] || run_args+=(--commit-as "$commit_as")
   [[ "$signoff" == 0 ]] || run_args+=(--signoff)
   [[ -z "$signing_key_secret" ]] || run_args+=(--signing-key-secret "$signing_key_secret")
   [[ "$ci_text" == 0 ]] || run_args+=(--ci-text)
+  [[ "$shadow" == 0 ]] || run_args+=(--shadow)
   for bot in "${bots[@]+"${bots[@]}"}"; do run_args+=(--bot "$bot"); done
 
   log "Storing this script in ConfigMap $namespace/pr-shepherd-script"
@@ -746,11 +776,12 @@ create_cronjob() {
   log "Creating CronJob $namespace/$name for your pull requests in $owner/$repo, schedule '$schedule'"
   jq -n --arg name "$name" --arg ns "$namespace" --arg sa "$sa" --arg schedule "$schedule" \
     --arg image "$cron_image" --arg secret "$token_secret" --arg api "$github_api_url" \
+    --argjson suspend "$([[ "$suspend" == 1 ]] && echo true || echo false)" \
     --argjson args "$(printf '%s\n' "${run_args[@]}" | jq -R . | jq -s .)" '{
     apiVersion: "batch/v1", kind: "CronJob",
     metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself"}},
     spec: {
-      schedule: $schedule, concurrencyPolicy: "Forbid", startingDeadlineSeconds: 300,
+      schedule: $schedule, suspend: $suspend, concurrencyPolicy: "Forbid", startingDeadlineSeconds: 300,
       successfulJobsHistoryLimit: 1, failedJobsHistoryLimit: 3,
       jobTemplate: {spec: {
         backoffLimit: 0, activeDeadlineSeconds: 600, ttlSecondsAfterFinished: 86400,
@@ -786,10 +817,29 @@ create_cronjob() {
     }
   }' | apply_json
   [[ "$dry_run" == 1 ]] && return 0
-  cat >&2 <<EOF
+  if [[ "$shadow" == 1 ]]; then
+    cat >&2 <<EOF
 
-The CronJob runs on '$schedule' with your token and creates one Task per new
-head of your open pull requests in $owner/$repo. Run it now with:
+The CronJob $name runs on '$schedule'$([[ "$suspend" == 1 ]] && echo ' once resumed') with your token and creates one
+shadow Task per new head of your open pull requests in $owner/$repo. A shadow
+Task reviews and plans in a read-only checkout and publishes nothing: no push,
+comment, review or label.
+EOF
+  else
+    cat >&2 <<EOF
+
+The CronJob runs on '$schedule'$([[ "$suspend" == 1 ]] && echo ' once resumed') with your token and creates one Task per new
+head of your open pull requests in $owner/$repo.
+EOF
+  fi
+  if [[ "$suspend" == 1 ]]; then
+    cat >&2 <<EOF
+It is suspended. Resume it with:
+  kubectl -n $namespace patch cronjob $name -p '{"spec":{"suspend":false}}'
+EOF
+  fi
+  cat >&2 <<EOF
+Run it now with:
   kubectl -n $namespace create job --from=cronjob/$name $name-now
 Follow it with:
   kubectl -n $namespace logs -l app.kubernetes.io/name=pr-shepherd-cron --tail=50
@@ -814,8 +864,11 @@ elif [[ -n "$mine_repo" ]]; then
   if [[ -z "$token_file" ]]; then
     if [[ "$dry_run" != 1 ]]; then
       kc get namespace "$namespace" >/dev/null 2>&1 || die "namespace $namespace not found; run setup.sh first"
-      kc -n "$namespace" get secret "$token_secret" >/dev/null 2>&1 ||
-        die "Secret $namespace/$token_secret not found; run: gh auth token | ./setup.sh --only-token"
+      if ! kc -n "$namespace" get secret "$token_secret" >/dev/null 2>&1; then
+        [[ "$suspend" == 1 && -n "$schedule" ]] ||
+          die "Secret $namespace/$token_secret not found; run: ./setup.sh --only-token"
+        log "note: Secret $namespace/$token_secret does not exist yet; sign in with ./setup.sh --only-token before you resume the CronJob"
+      fi
     fi
     ensure_agent
   fi
@@ -830,7 +883,7 @@ else
   if [[ "$dry_run" != 1 ]]; then
     kc get namespace "$namespace" >/dev/null 2>&1 || die "namespace $namespace not found; run setup.sh first"
     kc -n "$namespace" get secret "$token_secret" >/dev/null 2>&1 ||
-      die "Secret $namespace/$token_secret not found; run: gh auth token | ./setup.sh --only-token"
+      die "Secret $namespace/$token_secret not found; run: ./setup.sh --only-token"
   fi
   ensure_agent
   if [[ -n "$schedule" ]]; then
