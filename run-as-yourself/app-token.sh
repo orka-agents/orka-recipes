@@ -6,8 +6,8 @@
 #   ./app-token.sh                    # the shared GitHub App, for the App badge
 #   ./app-token.sh --client-id Iv23liExampleClientId   # your own GitHub App
 #
-# The OAuth token does not expire. A GitHub App token expires after 8 hours, so
-# that mode also installs a CronJob that renews it.
+# Both tokens expire after 8 hours (the OAuth sign-in asks for offline_access),
+# so each also installs a CronJob that renews it.
 #
 # Run ./app-token.sh --help for the options. setup.sh runs this after installing
 # Orka (setup.sh --github-app-client-id for the App mode).
@@ -46,9 +46,11 @@ shepherd uses if they exist. Only the client ID is needed; no client secret is
 ever used.
 
 With --oauth it signs in to the shared OAuth App "Orka Assist" (or your own
-OAuth App with --client-id). The token acts as you, does not expire, and is
-limited to the scopes you approve: public_repo by default, plus repo with
---private and workflow with --workflow. Nothing is renewed.
+OAuth App with --client-id). The token acts as you and is limited to the
+scopes you approve: public_repo by default, plus repo with --private and
+workflow with --workflow. It also asks for offline_access, so the token lasts 8
+hours and comes with a refresh token that the renewal CronJob uses. If GitHub
+returns no refresh token, it warns and stores a non-expiring token.
 
 Without --oauth it signs in to a GitHub App, so Orka's actions show your avatar
 with the App's badge: the shared App by default, or your own with --client-id.
@@ -108,6 +110,7 @@ if [[ "$oauth" == 1 ]]; then
   scope="public_repo"
   [[ "$want_private" == 0 ]] || scope+=" repo"
   [[ "$want_workflow" == 0 ]] || scope+=" workflow"
+  scope+=" offline_access"
 fi
 [[ "$client_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "--client-id must be a Client ID, not an App ID"
 [[ "$namespace" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "--namespace must be a Kubernetes namespace name"
@@ -390,8 +393,7 @@ login() {
   refresh="$(jq -r '.refresh_token // empty' <<<"$reply")"
   granted="$(jq -r '.scope // ""' <<<"$reply")"
   verify_token "$access" "$granted"
-  if [[ "$oauth" == 1 ]]; then
-    refresh=""
+  if [[ "$oauth" == 1 && -z "$refresh" ]]; then
     drop_app_renewal
   fi
   log "Storing the token in Secret $namespace/$token_secret"
@@ -399,7 +401,14 @@ login() {
     "$(jq -r '.refresh_token_expires_in // 15897600' <<<"$reply")"
   access=""
   if [[ "$oauth" == 1 ]]; then
-    log "An OAuth token does not expire, so nothing is renewed. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, Orka Assist."
+    if [[ -z "$refresh" ]]; then
+      log "warning: GitHub returned no refresh token, so this OAuth token does not expire and nothing is renewed. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, Orka Assist."
+    elif [[ "$install_cronjob" == 1 ]]; then
+      install_refresh_cronjob
+      log "The token lasts about 8 hours and is renewed automatically. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, Orka Assist."
+    else
+      log "Skipped the renewal CronJob. The token lasts about 8 hours; renew it with app-token.sh --refresh or sign in again."
+    fi
     cat >&2 <<EOF
 
 Done. Orka now acts as you. Next:
@@ -422,7 +431,6 @@ EOF
 }
 
 if [[ "$mode" == "refresh" ]]; then
-  [[ "$oauth" == 0 ]] || die "an OAuth token does not expire; there is nothing to refresh"
   refresh_once
 else
   exec </dev/null

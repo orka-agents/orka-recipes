@@ -380,8 +380,9 @@ The consent screen shows the app, your account, and the scope it asks for:
 you can write to, plus `repo` with `--private` (all private repositories you can
 reach) and `workflow` with `--workflow`. Read it before you approve. The app has
 no client secret in this flow: GitHub hands the token to the script that
-started the flow, which stores it in the cluster. The token acts as you and does
-not expire.
+started the flow, which stores it in the cluster. The token acts as you and
+expires after 8 hours (the sign-in also asks for `offline_access`); a renewal
+CronJob replaces it automatically, and revoking it works as before.
 
 **Only enter codes you started yourself.** The device flow works by you typing a
 code into github.com. An attacker who tricks you into entering a code they
@@ -443,9 +444,10 @@ plugin that enforces NetworkPolicy for anything beyond a test on your laptop.
 `shepherd.sh` clones and checks the branch anonymously and uses the token only to
 push. `--read-with-token always` changes that.
 
-**It isn't refreshed.** An OAuth token doesn't expire on a timer, so there is
-no renewal job, but it stops working if you revoke it, if an 11th token pushes
-it out, or if you don't use it for a year. Then clones and pushes fail; sign in
+**It is renewed automatically.** The OAuth token lasts 8 hours and the
+`app-token-refresh` CronJob renews it (no client secret needed for device-flow
+tokens). It stops working if you revoke it, if an 11th token pushes it out, or
+if the 6-month refresh token lapses. Then clones and pushes fail; sign in
 again with `./setup.sh --only-token`, which also refreshes the scheduled form's
 copies. The same goes for a token you provide with `--gh-token`:
 `gh auth token | ./setup.sh --only-token --gh-token`. (An App token is the
