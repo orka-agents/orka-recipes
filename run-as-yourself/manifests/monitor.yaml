@@ -11,7 +11,7 @@ metadata:
     app.kubernetes.io/part-of: orka-run-as-yourself
 spec:
   model:
-    name: gpt-5.3-codex
+    name: claude-opus-5.5
   systemPrompt:
     inline: |
       Review the exact pull request head you are given for correctness, tests,
@@ -20,9 +20,11 @@ spec:
   runtime:
     # RepositoryMonitor accepts claude, codex or opencode reviewers, and
     # claude or codex repairers; it refuses copilot for both.
-    type: codex
+    type: claude
     defaultMaxTurns: 50
-    defaultAllowBash: true
+    defaultAllowBash: false
+    defaultAllowedTools: [Read, Glob, Grep]
+    defaultReasoningEffort: medium
 ---
 apiVersion: core.orka.ai/v1alpha1
 kind: RepositoryMonitor

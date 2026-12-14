@@ -15,8 +15,9 @@ namespace="orka-system"
 context=""
 agent="pr-shepherd"
 reviewer="pr-shepherd-reviewer"
-runtime="codex"
+runtime=""
 model=""
+effort=""
 playbook=""
 shadow=0
 suspend=0
@@ -77,10 +78,14 @@ The fourth form waits for a Task created earlier.
 Options:
   --namespace NS            Orka namespace (default: orka-system)
   --context NAME            kubectl context (default: the current context)
-  --runtime TYPE            codex (default), claude, or copilot (one-off
+  --runtime TYPE            claude (default, or codex when --model names a
+                            GPT model), codex, or copilot (one-off
                             Tasks only; RepositoryMonitor refuses it)
-  --model NAME              model your gateway lists (default: gpt-5.3-codex,
-                            or claude-sonnet-4.6 with --runtime claude)
+  --model NAME              model your gateway lists (default: claude-opus-5.5,
+                            or gpt-5.3-codex with --runtime codex or copilot)
+  --effort LEVEL            reasoning effort: low, medium (default), high,
+                            xhigh or max; codex also takes none, and copilot
+                            takes no effort
   --playbook FILE           your own instructions or skill file (default:
                             playbook.md, or playbook-shadow.md with --shadow)
   --token-secret NAME       Secret with your GitHub token (default: github-as-me)
@@ -134,6 +139,7 @@ while [[ $# -gt 0 ]]; do
     --context) context="${2:?--context needs a value}"; shift 2 ;;
     --runtime) runtime="${2:?--runtime needs a value}"; shift 2 ;;
     --model) model="${2:?--model needs a value}"; shift 2 ;;
+    --effort) effort="${2:?--effort needs a value}"; shift 2 ;;
     --playbook) playbook="${2:?--playbook needs a file}"; shift 2 ;;
     --token-secret) token_secret="${2:?--token-secret needs a name}"; shift 2 ;;
     --commit-as) commit_as="${2:?--commit-as needs a value}"; shift 2 ;;
@@ -184,14 +190,26 @@ if [[ "$shadow" == 1 ]]; then
 fi
 [[ -n "$playbook" ]] || playbook="$here/playbook.md"
 [[ "$suspend" == 0 || -n "$schedule" ]] || die "--suspend needs --schedule"
-case "$runtime" in copilot | claude | codex) ;; *) die "--runtime must be codex, claude or copilot" ;; esac
+if [[ -z "$runtime" ]]; then
+  case "$model" in gpt-* | o[0-9]*) runtime="codex" ;; *) runtime="claude" ;; esac
+fi
+case "$runtime" in copilot | claude | codex) ;; *) die "--runtime must be claude, codex or copilot" ;; esac
 if [[ -z "$model" ]]; then
-  if [[ "$runtime" == claude ]]; then model="claude-sonnet-4.6"; else model="gpt-5.3-codex"; fi
+  if [[ "$runtime" == claude ]]; then model="claude-opus-5.5"; else model="gpt-5.3-codex"; fi
 fi
 case "$runtime/$model" in
   claude/gpt-* | claude/o[0-9]* | codex/claude-* | copilot/claude-*)
     die "--runtime $runtime cannot use $model; pick a matching --model" ;;
 esac
+if [[ "$runtime" == copilot ]]; then
+  [[ -z "$effort" ]] || die "--runtime copilot takes no --effort"
+else
+  effort="$(printf '%s' "${effort:-medium}" | tr '[:upper:]' '[:lower:]')"
+  case "$runtime/$effort" in
+    */low | */medium | */high | */xhigh | */max | codex/none) ;;
+    *) die "--effort must be low, medium, high, xhigh or max (codex also takes none)" ;;
+  esac
+fi
 if [[ -n "$schedule" && -z "$mine_repo" && "$runtime" == copilot ]]; then
   die "RepositoryMonitor refuses copilot Agents; use --runtime codex or claude with --schedule"
 fi
@@ -277,14 +295,15 @@ ensure_agent() {
     apply_json
   local tools='["Read","Glob","Grep","Edit","Write","Bash"]'
   jq -n --arg name "$agent" --arg ns "$namespace" --arg runtime "$runtime" --arg model "$model" \
-    --argjson tools "$tools" '{
+    --arg effort "$effort" --argjson tools "$tools" '{
       apiVersion: "core.orka.ai/v1alpha1", kind: "Agent",
       metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself"}},
       spec: {
         model: {name: $model},
         systemPrompt: {configMapRef: {name: ($name + "-playbook"), key: "playbook.md"}},
         runtime: ({type: $runtime, defaultMaxTurns: 80, defaultAllowBash: true}
-          + (if $runtime == "codex" then {} else {defaultAllowedTools: $tools} end))
+          + (if $runtime == "codex" then {} else {defaultAllowedTools: $tools} end)
+          + (if $effort == "" then {} else {defaultReasoningEffort: $effort} end))
       }
     }' | apply_json
 }
@@ -868,14 +887,16 @@ create_monitor() {
   name="$(dns_name "shepherd-${owner:0:16}-${repo:0:24}-$(short_hash "$(lower "$owner/$repo")")")"
 
   log "Ensuring Agent $namespace/$reviewer"
-  jq -n --arg name "$reviewer" --arg ns "$namespace" --arg runtime "$runtime" --arg model "$model" '{
+  jq -n --arg name "$reviewer" --arg ns "$namespace" --arg runtime "$runtime" --arg model "$model" \
+    --arg effort "$effort" '{
     apiVersion: "core.orka.ai/v1alpha1", kind: "Agent",
     metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "orka-run-as-yourself"}},
     spec: {
       model: {name: $model},
       systemPrompt: {inline: "Review the exact pull request head you are given for correctness, tests, security and maintainability. Do not edit files. Reply only with the structured review result the task asks for."},
       runtime: ({type: $runtime, defaultMaxTurns: 50}
-        + (if $runtime == "codex" then {defaultAllowBash: true} else {defaultAllowBash: false, defaultAllowedTools: ["Read","Glob","Grep"]} end))
+        + (if $runtime == "codex" then {defaultAllowBash: true} else {defaultAllowBash: false, defaultAllowedTools: ["Read","Glob","Grep"]} end)
+        + (if $effort == "" then {} else {defaultReasoningEffort: $effort} end))
     }
   }' | apply_json
 
