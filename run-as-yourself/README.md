@@ -81,7 +81,7 @@ piece is Orka's own, and the agent never holds the token:
 | Piece | What does it |
 | --- | --- |
 | Models | [Vekil](https://github.com/sozercan/vekil), signed in to your Copilot plan, or your own endpoint through a small relay, behind Orka's [provider proxy](https://orka-agents.github.io/orka/docs/provider-proxy) |
-| Agent | Orka's built-in Codex [agent runtime](https://orka-agents.github.io/orka/docs/agent-runtimes), with a short PR-shepherd playbook as its instructions |
+| Agent | Orka's built-in Claude Code [agent runtime](https://orka-agents.github.io/orka/docs/agent-runtimes) on Claude Opus 5.5 at medium effort, with a short PR-shepherd playbook as its instructions |
 | GitHub identity | A token from an OAuth device sign-in (or one you provide), in a Kubernetes Secret, used only by Orka's clean-room publisher |
 | One run | An agent Task bound to the pull request's head commit |
 | On a schedule | A CronJob that runs as you and makes a Task for each new head of your open pull requests; or, for maintainers, a [`RepositoryMonitor`](https://orka-agents.github.io/orka/docs/repository-monitors) for labelled pull requests |
@@ -171,9 +171,12 @@ kubectl -n vekil-system port-forward svc/vekil 1337:1337 &
 curl -s http://127.0.0.1:1337/v1/models | jq -r '.data[].id'
 ```
 
-The default model is `gpt-5.3-codex`. Pick another with `--model` on
-`shepherd.sh`; for the Codex runtime it must be one Vekil serves on
-`/responses`.
+The default is the Claude runtime on `claude-opus-5.5` at medium reasoning
+effort. Pick another model with `--model` on `shepherd.sh`, and another effort
+with `--effort` (`low`, `medium`, `high`, `xhigh` or `max`). Opus uses more of
+your plan's premium requests per call than smaller models such as
+`claude-sonnet-5.5`. For GPT and Codex models, use `--runtime codex` with a
+model Vekil serves on `/responses`, such as `gpt-5.3-codex`.
 
 To sign in again later, or to sign in on a cluster you set up with `--no-token`,
 run `./setup.sh --only-token`, or `./app-token.sh --oauth` directly. Do it
@@ -216,7 +219,9 @@ cluster and needs no key, `--gateway-url http://<service>.<namespace>.svc:<port>
 points the provider proxy at its Service directly.
 
 On the endpoint side, the relay needs only a URL the cluster's Pods can reach.
-The `--model` you pass to `shepherd.sh` must be one the endpoint serves.
+The `--model` you pass to `shepherd.sh` must be one the endpoint serves, with a
+`--runtime` that speaks its API: `claude` for Anthropic Messages, `codex` for
+OpenAI Responses.
 
 ## 2. Shepherd one pull request
 
@@ -228,7 +233,10 @@ The `--model` you pass to `shepherd.sh` must be one the endpoint serves.
 
 1. creates or updates the `pr-shepherd` Agent, with
    [`playbook.md`](playbook.md) as its instructions. The scheduled form uses
-   the same Agent, so `--runtime`, `--model` and `--playbook` change it too;
+   the same Agent, so `--runtime`, `--model`, `--effort` and `--playbook`
+   change it too. Running without them sets it back to the defaults, so an
+   Agent you made on Codex before moves to Claude Opus 5.5; pass
+   `--runtime codex` to keep it on Codex;
 2. reads the pull request with your `gh` login: head and base, failing and
    running checks (and whether each also fails on the base branch), unresolved
    review threads and reviews from bots, and whether the branch is behind or
@@ -825,9 +833,9 @@ see Orka's [runtime skills guide](https://orka-agents.github.io/orka/docs/guides
 
 | `--runtime` | Talks to Vekil with | Notes |
 | --- | --- | --- |
-| `codex` (default) | OpenAI Responses | GPT and Codex models on your plan. Works for one-off runs and the schedule. Always has a shell. |
-| `claude` | Anthropic Messages | Claude models on your plan; the default is `claude-sonnet-4.6`. Works for one-off runs and the schedule. |
-| `copilot` | OpenAI Responses | Copilot CLI with your plan's GPT models. One-off runs only: `RepositoryMonitor` refuses it, it can't load runtime skills, and its instructions can't contain an at sign. |
+| `claude` (default) | Anthropic Messages | Claude models on your plan; the default is `claude-opus-5.5` at `--effort medium`. Works for one-off runs and the schedule. |
+| `codex` | OpenAI Responses | GPT and Codex models on your plan; the default is `gpt-5.3-codex` at `--effort medium`, and it also takes `--effort none`. Works for one-off runs and the schedule. Always has a shell. |
+| `copilot` | OpenAI Responses | Copilot CLI with your plan's GPT models, and no `--effort`. One-off runs only: `RepositoryMonitor` refuses it, it can't load runtime skills, and its instructions can't contain an at sign. |
 
 All three reach your plan the same way: runtime, Orka's provider proxy, Vekil,
 Copilot. The built-in runtime images have no language toolchains, so the agent

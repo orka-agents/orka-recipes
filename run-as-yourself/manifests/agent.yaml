@@ -16,17 +16,20 @@ metadata:
     app.kubernetes.io/part-of: orka-run-as-yourself
 spec:
   model:
-    # Any model your gateway lists for the Responses API (see /v1/models).
-    name: gpt-5.3-codex
+    # Any Claude model your gateway lists (see /v1/models).
+    name: claude-opus-5.5
   systemPrompt:
     configMapRef:
       name: pr-shepherd-playbook
       key: playbook.md
   runtime:
-    # Codex CLI, pointed at Vekil through Orka's provider proxy. For Claude
-    # models on your plan use type: claude, a Claude model name, and
-    # defaultAllowedTools: [Read, Glob, Grep, Edit, Write, Bash].
-    type: codex
+    # Claude Code, pointed at Vekil through Orka's provider proxy. For GPT and
+    # Codex models on your plan use type: codex and a model such as
+    # gpt-5.3-codex, and drop defaultAllowedTools: Codex always has a shell,
+    # and its write sessions take no tool allowlist.
+    type: claude
     defaultMaxTurns: 80
-    # Codex always has a shell, and its write sessions take no tool allowlist.
     defaultAllowBash: true
+    defaultAllowedTools: [Read, Glob, Grep, Edit, Write, Bash]
+    # low, medium, high, xhigh or max; codex also takes none.
+    defaultReasoningEffort: medium
