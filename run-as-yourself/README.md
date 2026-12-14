@@ -1,0 +1,926 @@
+# Run Orka as yourself
+
+Shepherd your own pull requests with an Orka coding agent that pushes as you and
+thinks with models from your own GitHub Copilot plan. Two commands set it up on
+a Kubernetes cluster, kind included.
+
+## Quick start
+
+You need:
+
+- Docker and `kind` for a local cluster, or a Kubernetes cluster you can
+  install CRDs and cluster RBAC on;
+- `kubectl`, `helm` 3, `jq`, `curl`, and GitHub CLI (`gh`) signed in as you
+  (`gh auth status`) for the one-off form of `shepherd.sh`;
+- a GitHub Copilot plan on the same GitHub account, unless you bring your own
+  model endpoint (see [Use your own model endpoint](#use-your-own-model-endpoint));
+- an open pull request of yours on a branch you can push to.
+
+Then:
+
+```bash
+git clone https://github.com/orka-agents/orka-recipes
+cd orka-recipes/run-as-yourself
+kind create cluster          # skip this if you already have a cluster
+./setup.sh
+./shepherd.sh --wait --resolve-threads https://github.com/<owner>/<repo>/pull/<number>
+```
+
+`--resolve-threads` is optional: after the run's commit lands, it replies to and
+resolves, with your `gh` login, the bot review threads the run fixed. Leave it
+out to resolve threads yourself.
+
+To keep all your open pull requests in a repository shepherded, every 30
+minutes, with runs only for heads that need one:
+
+```bash
+./shepherd.sh --mine <owner>/<repo> --schedule '*/30 * * * *'
+```
+
+`setup.sh` installs Vekil, the model gateway, and Orka, then asks you to sign in
+twice, one after the other. Each time it prints a link with the code filled in.
+Open it in a browser signed in to your GitHub account and approve:
+
+1. Vekil's sign-in, for the Copilot plan: its code goes with the address
+   `https://github.com/login/device`.
+2. Orka's sign-in to GitHub, a device flow against a shared OAuth App named
+   **Orka Assist**. It asks for the `public_repo` scope.
+
+Only enter a code that you started yourself, by running `setup.sh` or
+`app-token.sh`. Never enter a code that someone else sends you. Installing takes
+a few minutes. `shepherd.sh` asks for nothing: it reads the pull request with
+your `gh` login, runs the agent once, and prints its summary.
+
+If your pull request's branch is in an organization's repository and the
+organization restricts OAuth apps, GitHub refuses Orka's token there, and
+`shepherd.sh` says what to do; see
+[Organizations that restrict OAuth apps](#organizations-that-restrict-oauth-apps).
+
+To stop, press Ctrl-C: that stops the waiting, and the run itself ends on its
+own within its timeout (45 minutes by default). Scheduled runs stop when you
+delete their CronJob or monitor:
+
+```bash
+kubectl -n orka-system delete cronjobs,repositorymonitors -l app.kubernetes.io/part-of=orka-run-as-yourself
+```
+
+Want Orka's actions to carry your avatar with an App badge instead? See
+[Show Orka's actions with an App badge](#show-orkas-actions-with-an-app-badge).
+
+To clean up a kind cluster, run `kind delete cluster`; on another cluster, see
+[Clean up](#clean-up). Then revoke the GitHub sign-in and Vekil's Copilot
+sign-in, as "Revoking it" under [Your GitHub identity](#your-github-identity)
+describes.
+
+## How it works
+
+Built by hand, this job is usually a scheduled container that installs `gh` and
+an agent CLI and keeps a GitHub token in the agent's environment. Here each
+piece is Orka's own, and the agent never holds the token:
+
+| Piece | What does it |
+| --- | --- |
+| Models | [Vekil](https://github.com/sozercan/vekil), signed in to your Copilot plan, or your own endpoint through a small relay, behind Orka's [provider proxy](https://orka-agents.github.io/orka/docs/provider-proxy) |
+| Agent | Orka's built-in Codex [agent runtime](https://orka-agents.github.io/orka/docs/agent-runtimes), with a short PR-shepherd playbook as its instructions |
+| GitHub identity | A token from an OAuth device sign-in (or one you provide), in a Kubernetes Secret, used only by Orka's clean-room publisher |
+| One run | An agent Task bound to the pull request's head commit |
+| On a schedule | A CronJob that runs as you and makes a Task for each new head of your open pull requests; or, for maintainers, a [`RepositoryMonitor`](https://orka-agents.github.io/orka/docs/repository-monitors) for labelled pull requests |
+
+The agent edits a checkout. It has no token and no way to merge, approve,
+close, label or comment. When it finishes, Orka's publisher commits the change
+as one commit and pushes it to your pull request branch with your token, and
+only if the branch hasn't moved since the run started.
+
+## Which Orka
+
+The recipe installs the latest release, **Orka 0.4.0**, from the Helm chart.
+Everything it uses is in that release: the built-in agent runtimes and provider
+proxy, the four workspace credential roles, commit author, message and SSH
+signing fields, `expectedRemoteSHA` for pushing onto an existing branch, and
+`RepositoryMonitor` repairs of fork pull requests and bot review threads. `main`
+adds things this recipe doesn't need, such as rotating a credential while a
+Task is running ([#1744](https://github.com/orka-agents/orka/pull/1744)). To try
+`main`, clone `github.com/orka-agents/orka` and pass
+`--orka-chart <checkout>/manifest_staging/charts/orka` to `setup.sh`. Orka's
+[installation guide](https://orka-agents.github.io/orka/docs/installation)
+covers the chart's other settings.
+
+## Before you start
+
+- A Kubernetes cluster you can install CRDs and cluster RBAC on, with a default
+  StorageClass. A laptop kind cluster is fine (`kind create cluster`).
+- `kubectl`, `helm` 3, `jq`, `curl`, and `gh` signed in as you
+  (`gh auth status`) for the one-off form of `shepherd.sh`.
+- A GitHub Copilot plan on the same account, or a model endpoint of your own.
+- Pull requests on branches you can push to: your own branches, or branches on
+  your fork.
+
+## 1. Set up
+
+From this folder:
+
+```bash
+./setup.sh
+```
+
+`setup.sh`:
+
+1. installs Vekil in `vekil-system` ([`manifests/vekil.yaml`](manifests/vekil.yaml))
+   and shows its GitHub sign-in code;
+2. installs Orka 0.4.0 in `orka-system`, with the provider proxy pointed at
+   Vekil. With `--namespace`, Orka goes there instead, and Vekil's network
+   policy admits the proxy from that namespace; pass the same `--namespace` to
+   `shepherd.sh`;
+3. signs Orka in to GitHub as you with the OAuth device flow
+   ([`app-token.sh --oauth`](app-token.sh)) and stores the token as the Secret
+   `github-as-me` in Orka's namespace, key `token`. Add `--private` for private
+   repositories and `--workflow` to change `.github/workflows` files;
+4. waits for you to finish the Vekil sign-in.
+
+Nothing is read from stdin and no token is printed or put on a command line.
+Both sign-ins look the same. For Orka's GitHub sign-in:
+
+```text
+  Sign Orka in to GitHub as you. Open this link in a browser signed in to the
+  GitHub account whose pull requests Orka should work on, check the consent
+  screen, and approve:
+
+    https://github.com/login/device?user_code=ABCD-1234
+
+  If the code is not filled in, open https://github.com/login/device and enter ABCD-1234.
+  Only enter a code that you started yourself; never one that someone else sends.
+```
+
+and for Vekil:
+
+```text
+  Sign Vekil in to your GitHub Copilot plan. Vekil's log says:
+
+    Please visit https://github.com/login/device and enter code: ABCD-1234
+```
+
+Open each address in a browser signed in to the account whose pull requests, and
+Copilot plan, you want to use, enter the code if the page asks, and approve.
+Vekil keeps its credential on its `vekil-auth` volume, so a restart doesn't ask
+again.
+
+Then check which models your plan gives you:
+
+```bash
+kubectl -n vekil-system port-forward svc/vekil 1337:1337 &
+curl -s http://127.0.0.1:1337/v1/models | jq -r '.data[].id'
+```
+
+The default model is `gpt-5.3-codex`. Pick another with `--model` on
+`shepherd.sh`; for the Codex runtime it must be one Vekil serves on
+`/responses`.
+
+To sign in again later, or to sign in on a cluster you set up with `--no-token`,
+run `./setup.sh --only-token`, or `./app-token.sh --oauth` directly. Do it
+between runs: each run is pinned to the Secret it started with and fails with
+`CredentialBlocked` if the Secret changes under it.
+
+### Use your own model endpoint
+
+Already have an Anthropic- and OpenAI-compatible endpoint, such as your own
+Vekil, a LiteLLM or an agentgateway? Skip the Copilot sign-in:
+
+```bash
+./setup.sh --model-endpoint https://models.example.com
+./setup.sh --model-endpoint https://models.example.com --model-key-secret my-model-key
+```
+
+Orka's provider proxy only forwards to a gateway; it holds no key for it.
+`setup.sh --model-endpoint` therefore installs a small relay Pod,
+`model-relay` ([`manifests/model-relay.yaml`](manifests/model-relay.yaml)), an
+unprivileged nginx in Orka's namespace, and points the provider proxy at it. The
+relay forwards every request to the endpoint, streaming included.
+
+If the endpoint needs a key, create it first as a Secret in Orka's namespace and
+pass its name with `--model-key-secret` (`--model-key-secret-key` names the key
+inside it; the default is `token`). Use input that does not land in your shell
+history:
+
+```bash
+kubectl -n orka-system create secret generic my-model-key --from-file=token=/dev/stdin
+```
+
+The relay reads the key from the Secret and adds it to each request as both
+`Authorization: Bearer <key>` and `x-api-key: <key>`, replacing whatever the
+caller sent. Because the key travels with every request, `setup.sh` refuses a
+plain `http://` endpoint together with `--model-key-secret`: a keyed endpoint
+must use `https://`. The agents never see the key. The relay accepts calls only
+from the provider proxy (a NetworkPolicy, on a cluster that enforces them) and is not
+reachable from outside the cluster. To use a gateway that already runs in the
+cluster and needs no key, `--gateway-url http://<service>.<namespace>.svc:<port>`
+points the provider proxy at its Service directly.
+
+On the endpoint side, the relay needs only a URL the cluster's Pods can reach.
+The `--model` you pass to `shepherd.sh` must be one the endpoint serves.
+
+## 2. Shepherd one pull request
+
+```bash
+./shepherd.sh --wait --resolve-threads https://github.com/<owner>/<repo>/pull/<number>
+```
+
+`shepherd.sh`:
+
+1. creates or updates the `pr-shepherd` Agent, with
+   [`playbook.md`](playbook.md) as its instructions. The scheduled form uses
+   the same Agent, so `--runtime`, `--model` and `--playbook` change it too;
+2. reads the pull request with your `gh` login: head and base, failing and
+   running checks (and whether each also fails on the base branch), unresolved
+   review threads and reviews from bots, and whether the branch is behind or
+   conflicting;
+3. if the head branch is in a repository you don't own, such as an
+   organization's, checks with the token Orka holds that GitHub lets it push
+   there, and stops with guidance if not;
+4. if the branch conflicts with its base, pushes a backup branch first (see
+   [Conflicts](#conflicts));
+5. creates one agent Task ([`manifests/task.yaml`](manifests/task.yaml) shows the
+   shape) that starts from the head commit and may publish only to the head
+   branch, at that same commit;
+6. with `--wait`, waits for it and prints the agent's summary;
+7. with `--resolve-threads`, replies to and resolves the threads the run fixed
+   (see [Resolving review threads](#resolving-review-threads)).
+
+It refuses pull requests you didn't open unless you pass `--any-author`, and
+runs once per head commit unless you pass `--force`.
+
+What you'll see:
+
+````text
+==> Creating Task orka-system/shepherd-project-42-0123abc-1f2e3d4c for fix-parser at 0123abc0123a
+==> Waiting for Task orka-system/shepherd-project-42-0123abc-1f2e3d4c
+==> phase Running, delivery NotRequested
+==> phase Succeeded, delivery VerifiedExact
+Delivery: VerifiedExact
+Pushed 4567def... to fix-parser
+### PR shepherd summary
+**Head:** 0123abc0123a. **Changes made:** yes.
+**CI:** unit-tests: this PR, fixed the off-by-one in parser.go.
+**Bot comments:** T1 parser.go:88 fixed; T2 README.md:12 declined, out of scope.
+**Branch:** up to date.
+**Needs the author:** nothing.
+```shepherd-threads
+{"fixed": [{"thread": "T1", "reason": "check the index before reading the next token"}]}
+```
+==> Replied on and resolved T1
+==> Resolved 1 review thread(s)
+````
+
+`NoChange` instead of `VerifiedExact` means the agent changed nothing, for
+example when every failure was a flake or a stale base. Add `--comment` to post
+the summary, without the `shepherd-threads` block, as one comment on the pull
+request. Your local `gh` posts it, after
+the Task succeeds; Orka's built-in runtimes have no GitHub write tools. The
+summary is model output from reading bot comments and code, so a comment
+crafted to steer the agent can steer it too: read it before you rely on
+`--comment`.
+
+Without `--wait`, follow a run with `kubectl -n orka-system get task <name> -w`
+or `./shepherd.sh --wait --task <name>`. `--dry-run` prints the objects instead
+of creating them.
+
+### Resolving review threads
+
+The prompt numbers each unresolved bot review thread (T1, T2, ...), and the
+agent ends its reply with a `shepherd-threads` block that lists the threads it
+fixed and checked in this run. With `--resolve-threads` (it needs `--wait`, and
+works with `--wait --task <name>` too), once the Task has succeeded,
+`shepherd.sh` uses your local `gh` login, the way `--comment` does, and for
+each listed thread:
+
+1. checks that the run's commit landed: the Task's delivery is `VerifiedExact`
+   and that commit is still on the pull request branch;
+2. checks that the thread was in the run's prompt, is still unresolved, was
+   opened by a bot, and that its file changed in the run's commit;
+3. replies on the thread with "Fixed in <sha>:" and the agent's one-line
+   reason in a code span, and a line saying an Orka agent run prepared it for
+   you;
+4. then resolves it. If the reply fails, the thread stays open.
+
+Threads the run declined, didn't mention, or that fail a check stay open, and
+the script prints one line for each saying why. The agent never sees a token:
+the replies and resolutions come from your own machine. The reason is model
+output, so `shepherd.sh` keeps it to one line of 300 characters, removes the
+characters that make mentions, issue references, images and HTML, and posts it
+inside a code span, so it can't carry links or formatting.
+
+As the pull request's author you can resolve threads on your own pull request,
+in an upstream organization's repository too. A bot GitHub App on a fork pull
+request can't: it would need to be installed on the upstream repository. That
+is why this runs as you, from your `gh` login.
+
+### Conflicts
+
+Orka's publisher pushes one commit on top of the head commit, with a single
+parent and only if the branch is still at that commit. It can't publish a merge
+commit, so a run can't merge the base into your branch. When the pull request
+conflicts with its base, `shepherd.sh` therefore:
+
+1. if the head repository is your own (your fork, for a fork pull request),
+   pushes a backup branch, `backup/<branch>-<short sha>`, at the head commit
+   there, with your sign-in (your `gh` login, or the stored token in the
+   `--mine` CronJob), and reads it back to check it points at that commit. It
+   only creates a branch; an existing one that points elsewhere is left alone.
+   If the backup fails, the run goes ahead without one, and says so. In a
+   repository you don't own, such as an organization's, it makes no backup
+   branch, so it doesn't add branches or start push workflows there; the run
+   doesn't rewrite the branch either way;
+2. lists the files that both the pull request and its base changed since they
+   parted, from GitHub's compare API: the conflicts are among them;
+3. passes both, with the commands to merge by hand, to the agent. The agent
+   fixes what it can on the head commit (CI, review threads), and the summary's
+   **Branch** line names the backup branch, the files and the commands:
+
+```bash
+git switch <branch>
+git pull --ff-only https://github.com/<head-owner>/<repo>.git <branch>
+git fetch https://github.com/<owner>/<repo>.git <base>
+git merge FETCH_HEAD   # resolve the conflicts, run the checks, git commit
+git push               # one merge commit on top; no force push
+```
+
+Nothing is rebased or force-pushed. Delete backup branches you no longer need
+with `git push origin --delete backup/<branch>-<short sha>`.
+
+### Pull requests from a fork
+
+Nothing changes on your side. The Task clones your fork at the head commit and
+pushes to the fork's branch; the base stays upstream, and upstream CI runs on
+the new commit as on any push. A first-time contributor's workflow runs may
+still wait for a maintainer's approval.
+
+## 3. On a schedule
+
+### All your own pull requests (the default)
+
+```bash
+./shepherd.sh --mine <owner>/<repo>                            # once, now
+./shepherd.sh --mine <owner>/<repo> --schedule '*/30 * * * *'  # on a schedule
+```
+
+`--mine` lists your open, non-draft pull requests in the repository, as you,
+and creates one one-off Task (step 2) for each head commit that needs one and
+has no Task yet, running or finished.
+
+A head needs a run when a check failed, a bot review thread is unresolved, or
+the branch conflicts with its base. `--mine` reads all of that for every pull
+request in the same GitHub query that lists them, before any Task exists, and
+skips the others without spending model tokens, with one line each:
+
+```text
+==> skip #42 at 0123abc0123a: checks 12 passed or skipped, 2 still running, none failed; no unresolved bot review threads; no conflict with the base
+```
+
+Checks that are still running don't hold a head back while none has failed; a
+later run picks the head up if one fails. A branch that is only behind its base
+doesn't count, because a run can't update it. Threads from people don't count
+either, because the agent works only on bot threads. When GitHub hasn't yet
+worked out whether a branch conflicts, `--mine` asks once more a few seconds
+later, and otherwise leaves the head for the next run. A head is shepherded once: when you push a new
+commit, the next run picks it up, and a commit the shepherd pushed itself is
+not shepherded again, so the agent can't loop on its own work. It needs no label and no rights on
+the repository beyond your own pull requests, so it works as an outside
+contributor whose branches live on a fork.
+
+With `--schedule`, the script installs a Kubernetes CronJob in `orka-system`
+([`manifests/mine-cronjob.yaml`](manifests/mine-cronjob.yaml)) that runs the
+same `--mine` pass in the cluster:
+
+- Your token reaches only the Job's Pod, as a read-only file from
+  `github-as-me`. The script sends it to GitHub's API in a request header and
+  never puts it in an argument, a log line or a Task.
+- The Job runs as the `pr-shepherd-cron` ServiceAccount. Its Role allows only
+  `create`, `get` and `list` on Tasks in `orka-system`, with no other
+  namespaces and no cluster-wide rights. It can't read Secrets, but every Task
+  it creates pushes with your token, so treat the ServiceAccount, and anyone
+  who can run Pods or Jobs as it, like the token itself.
+- The script itself comes from the ConfigMap `pr-shepherd-script`. Run
+  `--schedule` again after you update `shepherd.sh`.
+- The image is the community `alpine/k8s` image, pinned by digest. Any image
+  with bash, curl, jq and kubectl works: set `SHEPHERD_CRON_IMAGE` when you run
+  `--schedule`.
+- The Pod needs to reach `api.github.com` and the Kubernetes API.
+
+Run it once without waiting for the schedule (the script prints the CronJob's
+name; `kubectl -n orka-system get cronjobs` lists it too):
+
+```bash
+kubectl -n orka-system create job --from=cronjob/<cronjob-name> shepherd-now
+kubectl -n orka-system logs job/shepherd-now
+```
+
+#### Look first: shadow mode
+
+Want to see what the agent makes of your pull requests before it may change
+anything? Add `--shadow`:
+
+```bash
+./shepherd.sh --mine <owner>/<repo> --shadow --schedule '*/30 * * * *' --suspend
+```
+
+A shadow Task reviews the head commit and plans the changes it would make, in a
+read-only checkout, with the `pr-shepherd-shadow` Agent and
+[`playbook-shadow.md`](playbook-shadow.md). It carries no write credential: no
+commit, push, comment, review or label is made, and `--comment` is refused. The
+plan is in the Task's result (`./shepherd.sh --wait --task <name>`, or the Orka
+dashboard). Shadow and normal Tasks are tracked separately, so switching to
+normal runs later still shepherds each head once. `--suspend` creates the
+CronJob suspended; resume it when you are ready:
+
+```bash
+kubectl -n orka-system patch cronjob <cronjob-name> -p '{"spec":{"suspend":false}}'
+```
+
+The shadow CronJob still holds your token to list your pull requests. A public
+repository is cloned without it.
+
+Rather keep the schedule on your own machine? A cron or launchd entry that runs
+`./shepherd.sh --mine <owner>/<repo>` does the same with your local `gh` login,
+as long as the machine is awake.
+
+### Labelled pull requests, for maintainers
+
+```bash
+./shepherd.sh --schedule '*/30 * * * *' https://github.com/<owner>/<repo>
+```
+
+If you can label pull requests in the repository, Orka's `RepositoryMonitor`
+([`manifests/monitor.yaml`](manifests/monitor.yaml)) does more than `--mine`.
+Add the label `shepherd` to each pull request you want looked after, and
+`shepherd:pause` to stop one. On each tick the monitor reads the repository as
+you, and for each labelled pull request it:
+
+- reviews the current head with the `pr-shepherd-reviewer` Agent, in a Task
+  that can read the code but can't publish. The review stays in Orka; nothing
+  is posted;
+- repairs it with `pr-shepherd`: review findings, checks the pull request broke,
+  and unresolved review threads, then replies on each thread it fixed. Threads
+  count from the bots you name with `--bot <login>[bot]` (none by default) and
+  from anyone with write access to the repository;
+- brings a branch that is behind up to date with GitHub's update-branch merge,
+  or with `--update-strategy rebase`, a rebase in the publisher followed by an
+  exact force-with-lease push. Conflicts are left to you;
+- repairs fork pull requests too, while "Allow edits by maintainers" is on.
+
+The label is the only filter: Orka 0.4.0 has no "opened by me" setting. Anyone
+who can label pull requests in the repository can put `shepherd` on someone
+else's, and Orka then works on it as you, pushing wherever your token can push.
+Use the monitor only in repositories where you trust everyone with triage
+rights, and check the label list now and then.
+
+Orka keeps the monitor's four credential roles in separate Secrets, so the
+script copies `github-as-me` into `github-as-me-read`,
+`-publication-read`, `-push` and `-forge`. The monitor refuses the `copilot`
+runtime, so it uses `codex` or `claude`.
+
+Neither form is a scheduled Orka Task. A scheduled Task is a fixed template: it
+would start every run from the head commit you gave it, and its push would be
+refused once the branch moves.
+
+## Your GitHub identity
+
+**What the sign-in is.** `setup.sh` runs GitHub's OAuth device flow against a
+shared public OAuth App named **Orka Assist** (Client ID `Ov23liCRbY0Tpu8QbrHg`).
+The consent screen shows the app, your account, and the scope it asks for:
+`public_repo` by default, which lets the app read and write public repositories
+you can write to, plus `repo` with `--private` (all private repositories you can
+reach) and `workflow` with `--workflow`. Read it before you approve. The app has
+no client secret in this flow: GitHub hands the token to the script that
+started the flow, which stores it in the cluster. The token acts as you; how
+long it lasts is under [How long the token lasts](#how-long-the-token-lasts).
+
+**Only enter codes you started yourself.** The device flow works by you typing a
+code into github.com. An attacker who tricks you into entering a code they
+started gets a token for your account. Enter a code only when you just ran
+`setup.sh` or `app-token.sh` and it printed that code. Never enter one from a
+message, email or web page.
+
+**The limit.** GitHub keeps at most 10 tokens per user, per OAuth App and scope
+combination; creating an 11th revokes the oldest. If you sign in on many
+clusters, the oldest one's token stops working and its clones and pushes fail
+until you sign in there again.
+
+**What the token can do.** Within the scope you approved, it can read and write
+every repository you can, public ones only with the default scope. Orka uses it
+only for the clone, push and API calls of each run, but anyone who can read
+Secrets in `orka-system`, create Pods, Jobs or Tasks there, exec into Pods
+there, or change the CronJob or its ConfigMap, can use it. Keep that namespace
+to yourself. The scope is wider than the repositories you shepherd; for a
+narrower token, create a fine-grained personal access token for just those
+repositories, with Contents and Pull requests read and write (and Checks and
+Commit statuses read for the monitor), and store it with
+`./setup.sh --only-token --gh-token`.
+
+**What appears under your name.**
+
+- Each push, and the commit itself: author and committer are your GitHub name
+  and no-reply address (`<id>+<login>@users.noreply.github.com`), so GitHub
+  links the commit to your account. `--commit-as 'Name <email>'` picks another
+  identity, and `--commit-as orka` keeps Orka's `Orka Publisher`.
+- The summary comment, when you pass `--comment`.
+- With `--resolve-threads`, a reply on each review thread the run fixed, and
+  the thread marked resolved.
+- A `backup/<branch>-<short sha>` branch in your own head repository when the
+  pull request conflicts with its base.
+- With `--mine`, the same pushes for each of your pull requests.
+- With the monitor: repair commits, update-branch merge commits and replies on
+  review threads.
+- CI runs those pushes start.
+
+**What the agent sees.** Not the token. The runtime Pod gets a checkout without
+Git credentials, and no GitHub Secret is mounted into it. Orka's
+Workspace/Publisher asks Orka's credential broker for the token for each clone,
+push and check it makes, and the broker gives it to nothing else. The `--mine`
+CronJob's Pod also holds it, to list your pull requests. The token never enters
+the agent's processes, a Task, or the logs.
+
+The network boundaries around that rely on NetworkPolicy: Orka's policies keep
+the runtime Pod off the internet, and the recipe's policy keeps other Pods away
+from Vekil, which has no authentication of its own. On a cluster that doesn't
+enforce NetworkPolicy, the agent can reach the internet (though still without
+your token), and any Pod can use your Copilot plan through Vekil. Use a network
+plugin that enforces NetworkPolicy for anything beyond a test on your laptop.
+
+**Public repositories are read without it.** For a public pull request,
+`shepherd.sh` clones and checks the branch anonymously and uses the token only to
+push. `--read-with-token always` changes that.
+
+**Revoking it.**
+
+1. Stop Orka using it:
+   `kubectl -n orka-system delete cronjobs,secrets -l app.kubernetes.io/part-of=orka-run-as-yourself`.
+2. Revoke it on GitHub: Settings, Applications, Authorized OAuth Apps, Orka
+   Assist, Revoke. That revokes every Orka Assist token on your account. If you
+   stored a GitHub CLI token instead, revoke it under Authorized OAuth Apps,
+   GitHub CLI; that revokes every GitHub CLI token on your account, so run
+   `gh auth login` again on your machines. A fine-grained token can be revoked
+   on its own under Settings, Developer settings.
+3. For the Copilot sign-in, delete Vekil (`kubectl delete namespace vekil-system`
+   also deletes its volume) and revoke the app you approved on the device page
+   under Settings, Applications.
+4. If you set up commit signing, delete the signing key from your account
+   under Settings, SSH and GPG keys.
+
+### How long the token lasts
+
+It depends on the sign-in, and on what GitHub returns:
+
+| Sign-in | Expires? | Renewal |
+| --- | --- | --- |
+| OAuth, Orka Assist (the default) | Not unless GitHub's reply carries a refresh token. An OAuth App's tokens don't expire; `app-token.sh` asks for `offline_access` anyway and, if GitHub ever returns a refresh token, treats the token as expiring after 8 hours. It prints which case you got. | None needed for a non-expiring token. With a refresh token, the `app-token-refresh` CronJob renews it. |
+| GitHub App (`--github-app-client-id`) | After 8 hours, if the App's "Expire user authorization tokens" setting is on (the default); its refresh token lasts 6 months. | The `app-token-refresh` CronJob, every 15 minutes, renews within an hour of expiry. With the setting off, the token doesn't expire and there is no CronJob. |
+| Your own token (`--gh-token`) | GitHub CLI's token doesn't expire; a fine-grained token expires on the date you chose. | None. Store a new one before it expires. |
+
+Any of them stops working if you revoke it, if an 11th token for the same app
+and scopes pushes it out, or, for GitHub, after a year without use. A renewed
+token also stops if its refresh token lapses. Then clones and pushes fail; sign
+in again with `./setup.sh --only-token` (or
+`gh auth token | ./setup.sh --only-token --gh-token`), which also updates the
+scheduled form's copies. Each sign-in removes the renewal CronJob, its Jobs and
+the refresh Secret left by an earlier one before it stores the new token, so an
+old renewal can't write its token back over the new one. Do it between runs:
+each run is pinned to the Secret it started with and fails with
+`CredentialBlocked` if the Secret changes under it.
+
+### Organizations that restrict OAuth apps
+
+An organization can require an owner's approval before an OAuth app reaches its
+repositories, or require single sign-on. GitHub then refuses the Orka Assist
+token there with a 403 that says "organization has enabled OAuth App access
+restrictions" (or names SAML). This matters where Orka uses that token in the
+organization's repositories: pushing to a branch there, reading a private one,
+and the `--mine` CronJob's queries. A pull request from your fork pushes to
+your fork, which no organization restricts.
+
+Before each run that pushes to a repository you don't own, `shepherd.sh` reads
+that repository with the stored token. If GitHub answers with that 403, or says
+the token can't push there, it stops before the run and prints what to do. That
+catches most cases but not all: GitHub may let a restricted token read a public
+repository and refuse only the push. It
+prints the same guidance when a run's push is refused with that message, and
+when the `--mine` CronJob's query is. You can:
+
+1. ask an owner of the organization to approve Orka Assist (organization
+   settings, Third-party access, OAuth app policy), then run `shepherd.sh` again;
+2. for single sign-on, authorize the token for the organization: Settings,
+   Applications, Authorized OAuth Apps, Orka Assist, Grant;
+3. or store a token the organization already allows:
+   `gh auth token | ./setup.sh --only-token --gh-token`. This costs scope:
+   `gh auth token` prints GitHub CLI's OAuth token, and with its default scopes
+   (`repo`, `read:org`, `gist`; see `gh auth status`) it can read and write
+   every repository you can, private ones included, where Orka Assist's
+   default is `public_repo`. A fine-grained personal access token for just the
+   repositories you shepherd is narrower, if the organization allows those.
+
+## Show Orka's actions with an App badge
+
+With the default sign-in every action Orka takes looks like you typed it. With a
+GitHub App, GitHub shows your avatar with the App's badge on the actions Orka
+takes through the API, so it is visible which ones came from Orka. This is
+optional; the default keeps working, and you can switch back at any time.
+
+`--github-app-client-id` is this mode. Without an ID it uses the **shared GitHub
+App**, Client ID `Iv23ct0jClrtBOvE3SWX`:
+
+```bash
+./setup.sh --github-app-client-id
+```
+
+The shared App works only where it is installed: the account that owns the
+repository (you, for your own repositories and forks; an organization, for its
+repositories) must have installed it, which needs that owner's approval. Until
+then calls fail with `Resource not accessible by integration`, and the script
+tells you which accounts have it installed. Where you can't get it installed,
+use the default OAuth sign-in, or [create your own App](#1-create-the-app) and
+pass its Client ID: `--github-app-client-id <client-id>`.
+
+GitHub's documentation describes the badge: when an App acts for a user with a
+user access token, "the GitHub UI will show the user's avatar photo along with
+the app's identicon badge"
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)).
+Expect it on comments, review-thread replies and pull requests Orka creates. The
+documentation does not say how GitHub labels a `git push` or the commits in it,
+so check that on your first run.
+
+**The limit: the App must be installed on the account that owns the repository.**
+A user access token reaches only what you can access, within the permissions
+the App has, and only where the App is installed
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)).
+Your own repositories and your forks qualify, because you can install your own
+App on your own account. A repository owned by an organization or another user
+needs that owner to install the App. Until they do, calls there fail with
+`Resource not accessible by integration`.
+
+**The fallback.** For a repository where the App is not installed, use the
+default mode: `./setup.sh --only-token` signs in with OAuth, removes the renewal
+CronJob, its Jobs and the refresh Secret, and replaces the App token in
+`github-as-me` and the shepherd's copies.
+`gh auth token | ./setup.sh --only-token --gh-token` does the same with a token
+of your own. Run `app-token.sh` again to return to the App.
+
+### 1. Create the App
+
+In GitHub, open your profile picture, Settings, Developer settings, GitHub Apps,
+New GitHub App
+([docs](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)).
+Then:
+
+- **GitHub App name** and **Homepage URL**: anything; the name is shown on the
+  badge.
+- **Callback URL**: leave empty. The device flow does not use it.
+- **Expire user authorization tokens**: leave ticked. Tokens then last 8 hours
+  and renew automatically (see below). GitHub stops allowing new Apps to turn
+  expiry off from 5 January 2027.
+- **Enable Device Flow**: tick it
+  ([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)).
+- **Webhook, Active**: untick; Orka does not need webhooks from the App.
+- **Permissions**, repository permissions, at the least (the exact mapping is in
+  GitHub's
+  [permissions reference](https://docs.github.com/en/rest/overview/permissions-required-for-github-apps)):
+
+  | Permission | Access | For |
+  | --- | --- | --- |
+  | Contents | Read and write | clone, and push to a branch |
+  | Pull requests | Read and write | open a pull request, comment, reply to review threads, resolve them |
+  | Checks | Read | check runs for the pull request head |
+  | Commit statuses | Read | commit statuses |
+  | Issues | Read and write | only for the labelled monitor (issue comments and labels) |
+  | Actions | Read | only for the monitor (workflow runs and logs) |
+  | Workflows | Read and write | only if a push may change files under `.github/workflows`. |
+
+  GitHub's page on choosing permissions says to request Contents for HTTP-based
+  Git access, and Workflows to access or edit files in `.github/workflows`. It
+  does not say which permission resolving a review thread needs; Pull requests
+  write is the expected one, and the first run will show.
+- **Where can this GitHub App be installed**: Only on this account.
+
+Click Create GitHub App. Copy the **Client ID** from the App's settings page (it
+is not the App ID). You do not need a client secret, a private key or a webhook.
+
+GitHub also lets you create an App from a
+[manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest),
+but that flow needs a web page of yours to receive the redirect, so the form
+above is shorter for one App.
+
+### 2. Install it on your account
+
+On the App's settings page, open Install App, choose your account, and select the
+repositories Orka will work in
+([docs](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)).
+Select only the repositories you shepherd.
+
+### 3. Sign Orka in
+
+```bash
+./setup.sh --github-app-client-id <client-id>
+```
+
+on a fresh setup, or, with Orka already installed:
+
+```bash
+./app-token.sh --client-id <client-id>
+```
+
+(Leave out the Client ID to use the shared App.) Neither reads a token from
+stdin. `app-token.sh` runs GitHub's device flow with
+only the Client ID: it prints one link with the code filled in, such as
+`https://github.com/login/device?user_code=ABCD-1234`, and waits while you open
+it in a browser signed in to your account and approve, only if you just started
+this sign-in yourself. (The code in the link
+is a convenience GitHub's documentation does not describe; if the page asks for
+the code, the script prints it too.) It then stores the token in the same Secret
+as before, `github-as-me`, key `token`, and in the scheduled shepherd's copies if
+they exist, so `shepherd.sh` needs no change. It checks the token with GitHub and
+tells you which accounts have the App installed; if there are none, it says so.
+
+With `setup.sh`, the Vekil sign-in code appears too. Approve both.
+
+### How the token is renewed
+
+A GitHub App's expiring user access tokens last 8 hours, and come with a
+refresh token that lasts 6 months and is replaced each time it is used. A token from the device
+flow refreshes with the Client ID alone
+([docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)).
+`app-token.sh` therefore:
+
+- keeps the refresh token in its own Secret, `github-as-me-refresh`, which no
+  Task, Pod or the agent mounts;
+- installs the CronJob `app-token-refresh` ([`manifests/app-token-refresh.yaml`](manifests/app-token-refresh.yaml)),
+  which every 15 minutes checks the expiry and, within an hour of it, renews the
+  token. The CronJob's ServiceAccount can only get and update the Secrets named
+  in its Role: the token Secret, the refresh Secret, and the shepherd's four
+  copies. It cannot create or list Secrets, or touch anything else;
+- saves the new refresh token before it writes the new access token anywhere,
+  because the old one stops working at once. If a write fails in between, the
+  next run renews again and repairs it;
+- warns in the Job log when the refresh token has under 14 days left. Sign in
+  again with `app-token.sh` before it expires; after 6 months without renewal
+  the only way back is the device flow.
+
+A Task that is running when the token changes fails with `CredentialBlocked`,
+because each run is pinned to the Secret version it started with. Renewal happens
+about once every 7 hours, so start long runs after one.
+
+If the App's tokens do not expire, there is nothing to renew and no CronJob.
+`--no-refresh-cronjob` skips the CronJob; then renew by running
+`./app-token.sh --refresh --client-id <client-id>` before the 8 hours are up, or
+sign in again.
+
+### Revoking it
+
+1. `kubectl -n orka-system delete cronjob app-token-refresh` and delete the
+   Secrets `github-as-me` and `github-as-me-refresh` (and the copies, if you made
+   them).
+2. On GitHub, Settings, Applications, Authorized GitHub Apps, revoke the App.
+   Uninstall it under Installed GitHub Apps, or delete it under Developer
+   settings.
+
+## Signed and signed-off commits
+
+- **DCO.** `--signoff` adds `Signed-off-by: <your name> <your email>` to the
+  commit message. That certifies the change as yours under the DCO. The agent
+  acts on bot comments and code that anyone could have written, and Orka pushes
+  before you see the change, so use `--signoff` only where you review every
+  shepherd commit and would amend or revert one you can't stand behind.
+- **Signing.** Orka's publisher signs with an SSH key, not GPG. To get commits
+  marked Verified as you, make an SSH key just for this, add its public half to
+  your GitHub account as a **signing** key, and store the private half
+  unencrypted:
+
+  ```bash
+  keydir="$(mktemp -d)"
+  ssh-keygen -t ed25519 -N '' -C orka-signing -f "$keydir/orka-signing"
+  cat "$keydir/orka-signing.pub"   # add this on GitHub as a signing key
+  kubectl -n orka-system create secret generic github-ssh-signing \
+    --from-file=signingKey="$keydir/orka-signing"
+  kubectl -n orka-system label secret github-ssh-signing \
+    app.kubernetes.io/part-of=orka-run-as-yourself
+  ./shepherd.sh --signing-key-secret github-ssh-signing <pull-request-url>
+  ```
+
+  Then delete `$keydir`; the cluster holds the only copy of the private key.
+  The commit email must be a verified address on your account; the default
+  no-reply address is. Your own GPG key can't be used.
+
+## Bring your own skill file
+
+The Agent's instructions come from the ConfigMap `pr-shepherd-playbook`, which
+`shepherd.sh` builds from [`playbook.md`](playbook.md). Use your own instead:
+
+```bash
+./shepherd.sh --playbook ~/skills/pr-shepherd/SKILL.md <pull-request-url>
+```
+
+It replaces the instructions for every later run of that Agent. Keep the parts
+that match how Orka works: the agent can only edit files, and Orka pushes one
+commit. The `copilot` runtime rejects instructions that contain an at sign.
+Codex and Claude Agents can also load Agent Skills from a digest-pinned image;
+see Orka's [runtime skills guide](https://orka-agents.github.io/orka/docs/guides/runtime-skills).
+
+## Runtime and model
+
+| `--runtime` | Talks to Vekil with | Notes |
+| --- | --- | --- |
+| `codex` (default) | OpenAI Responses | GPT and Codex models on your plan. Works for one-off runs and the schedule. Always has a shell. |
+| `claude` | Anthropic Messages | Claude models on your plan; the default is `claude-sonnet-4.6`. Works for one-off runs and the schedule. |
+| `copilot` | OpenAI Responses | Copilot CLI with your plan's GPT models. One-off runs only: `RepositoryMonitor` refuses it, it can't load runtime skills, and its instructions can't contain an at sign. |
+
+All three reach your plan the same way: runtime, Orka's provider proxy, Vekil,
+Copilot. The built-in runtime images have no language toolchains, so the agent
+can read and edit code but can't build it or run tests. Give it a toolbox
+(Orka's [toolboxes guide](https://orka-agents.github.io/orka/docs/guides/toolboxes))
+for that.
+
+## Limits
+
+- **Only what your token allows.** It can't push to branches you can't push to,
+  add labels where you lack triage rights, or re-run CI. Nothing in Orka re-runs
+  CI either; a flaky job is reported for you to re-run.
+- **No merging or rebasing in a one-off run.** Orka's publisher pushes one
+  single-parent commit on top of the head commit, so it can't publish a merge.
+  A conflicting branch gets a backup branch and the merge commands in the
+  summary (see [Conflicts](#conflicts)); a branch that is only behind gets the
+  commands. The labelled monitor's update-branch merge and rebase don't make a
+  backup branch.
+- **A snapshot, not live GitHub.** The agent sees the pull request as
+  `shepherd.sh` read it when it created the Task. Check output and logs aren't
+  included; annotations are, with their messages only under `--ci-text`, because
+  CI output can contain secrets that would end up in the Task spec and the model
+  provider's hands.
+- **One run per head.** `--mine` shepherds each head commit once. A run that
+  ended without fixing everything isn't retried until the head changes; use
+  `shepherd.sh --force <pull-request-url>` for another go.
+- **The monitor works by label.** It has no "authored by me" filter, so you need
+  the rights to label, and anyone else who can label can opt a pull request in
+  under your name. `--mine` has neither problem.
+- **Unhelpful errors for a refused token.** A refused clone shows as
+  `WorkspaceUnsupported` after a few minutes of retries, and a refused push as
+  `DeliveryConflict` with the branch unchanged.
+
+## What's next
+
+The token is the weak point: a long-lived credential for every repository your
+scope reaches. [Show Orka's actions with an App badge](#show-orkas-actions-with-an-app-badge)
+replaces it with a short-lived token for just the repositories you install an
+App on. A shared App that issues Orka short-lived tokens per operation would go
+further. Related work in Orka: [#1232](https://github.com/orka-agents/orka/issues/1232), minting GitHub
+App installation tokens per publisher operation.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `setup.sh` shows no sign-in code | `kubectl -n vekil-system logs deploy/vekil --follow`. An expired code: `kubectl -n vekil-system rollout restart deploy/vekil`. |
+| The GitHub sign-in code expired or was denied | Run `./setup.sh --only-token` again for a new code. |
+| "organization has enabled OAuth App access restrictions", or SAML, or clones and pushes fail in an organization's repository after an OAuth sign-in | The organization restricts OAuth apps or requires single sign-on. See [Organizations that restrict OAuth apps](#organizations-that-restrict-oauth-apps). |
+| `--resolve-threads` leaves a thread open | Its line says why: the run didn't list it as fixed, didn't change its file, its commit isn't on the branch any more, or it was resolved already. |
+| "could not make the backup branch" | Your sign-in can't create branches in the head repository. The run goes ahead without a backup; make one yourself before you merge. |
+| Clones and pushes fail after working before | The OAuth token was revoked or pushed out by newer ones (10 per user, app and scope); sign in again with `./setup.sh --only-token`. |
+| `model-relay` Pod not Ready, or models answer 401 or 502 | `kubectl -n orka-system logs deploy/model-relay`. Check that the endpoint is reachable from the cluster and that the key Secret named with `--model-key-secret` holds the right key. |
+| Vekil Pod never Ready | The sign-in isn't finished, or the account has no Copilot plan. |
+| Task fails at once, or stays Pending | `kubectl -n orka-system get agent pr-shepherd -o yaml` and `kubectl -n orka-system get runtimepools`. The model must be one `/v1/models` lists. |
+| `WorkspaceUnsupported`: resolve source workspace | The clone was refused: a private repository read without a token, or a revoked token. |
+| `DeliveryConflict`, remote branch unchanged | The push was refused (token revoked, or no write access to the head repository), or the branch moved during the run. Run `shepherd.sh` again for the new head. |
+| `CredentialBlocked` | The Secret changed or disappeared during the run. |
+| CronJob run fails | `kubectl -n orka-system logs job/<job>`. "the GitHub API refused the request" means the token in `github-as-me` is invalid or can't reach GitHub. |
+| Monitor `RunFailed` with 401 | The token in `github-as-me-*` is invalid; refresh with `setup.sh --only-token`. |
+| `app-token.sh` says GitHub refused the device flow | The Client ID is wrong (it is not the App ID), or Enable Device Flow is not ticked in the App's settings. |
+| `Resource not accessible by integration` | The App is not installed on the account that owns the repository, or lacks a permission from the table. |
+| Renewal Job fails with "no longer accepts the refresh token" | It expired or was used elsewhere; sign in again with `app-token.sh`. |
+| Monitor `UnsupportedReviewerAgent` or `UnsupportedRepairerAgent` | Use `--runtime codex` or `claude` with `--schedule`. |
+
+## Clean up
+
+```bash
+kubectl -n orka-system delete cronjobs,repositorymonitors,tasks,agents,configmaps,secrets \
+  -l app.kubernetes.io/part-of=orka-run-as-yourself
+kubectl -n orka-system delete serviceaccounts,roles,rolebindings \
+  -l app.kubernetes.io/part-of=orka-run-as-yourself
+helm uninstall orka -n orka-system
+kubectl delete namespace vekil-system   # if you installed Vekil
+```
+
+On a throwaway kind cluster, `kind delete cluster` removes everything. Then
+revoke the tokens as above.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| [`setup.sh`](setup.sh) | Installs a model gateway (Vekil, or your own endpoint) and Orka, and signs in to GitHub |
+| [`app-token.sh`](app-token.sh) | Signs in with the device flow: the shared OAuth App by default (`--oauth`), or a GitHub App for the badge, which it also renews |
+| [`shepherd.sh`](shepherd.sh) | One run for a pull request, all of yours with `--mine`, or a schedule |
+| [`playbook.md`](playbook.md) | The agent's instructions |
+| [`playbook-shadow.md`](playbook-shadow.md) | The instructions for `--shadow`: review and plan, change nothing |
+| [`manifests/vekil.yaml`](manifests/vekil.yaml) | Vekil Deployment, Service, volume and ingress policy |
+| [`manifests/model-relay.yaml`](manifests/model-relay.yaml) | The relay for `--model-endpoint`: Deployment, Service and ingress policy |
+| [`manifests/model-relay.conf.template`](manifests/model-relay.conf.template) | The relay's nginx configuration |
+| [`manifests/agent.yaml`](manifests/agent.yaml) | The `pr-shepherd` Agent |
+| [`manifests/task.yaml`](manifests/task.yaml) | An annotated one-off Task |
+| [`manifests/mine-cronjob.yaml`](manifests/mine-cronjob.yaml) | The `--mine` schedule: CronJob, ServiceAccount and Role |
+| [`manifests/monitor.yaml`](manifests/monitor.yaml) | The labelled schedule for maintainers |
+| [`manifests/app-token-refresh.yaml`](manifests/app-token-refresh.yaml) | The App token renewal: CronJob, ServiceAccount and Role |

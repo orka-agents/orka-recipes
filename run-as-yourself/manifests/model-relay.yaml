@@ -1,0 +1,132 @@
+# A relay between Orka's provider proxy and an existing model endpoint.
+# setup.sh --model-endpoint URL installs it. The relay holds the endpoint's key
+# (from a Secret you create) and adds it to each request, so the provider proxy
+# and the agents never see it. Only the provider proxy may call the relay.
+#
+# The nginx configuration comes from the ConfigMap model-relay-conf, which
+# setup.sh builds from model-relay.conf.template.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: model-relay
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-relay
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+    app.kubernetes.io/name: model-relay
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: model-relay
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: orka-run-as-yourself
+        app.kubernetes.io/name: model-relay
+    spec:
+      serviceAccountName: model-relay
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: MODEL_RELAY_IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: NGINX_ENTRYPOINT_QUIET_LOGS
+              value: "1"
+            - name: MODEL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: MODEL_KEY_SECRET_PLACEHOLDER
+                  key: MODEL_KEY_SECRET_KEY_PLACEHOLDER
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: template
+              mountPath: /etc/nginx/templates
+              readOnly: true
+            - name: conf
+              mountPath: /etc/nginx/conf.d
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: template
+          configMap:
+            name: model-relay-conf
+        - name: conf
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-relay
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  selector:
+    app.kubernetes.io/name: model-relay
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-relay
+  namespace: orka-system
+  labels:
+    app.kubernetes.io/part-of: orka-run-as-yourself
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: model-relay
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              orka.ai/network-role: provider-auth-proxy
+      ports:
+        - protocol: TCP
+          port: 8080
