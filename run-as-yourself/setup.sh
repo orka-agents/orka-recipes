@@ -140,12 +140,8 @@ if [[ -n "$model_endpoint" ]]; then
   model_endpoint="${model_endpoint%/}"
   [[ "$model_endpoint" =~ ^(https?)://([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--model-endpoint must be an http(s) URL with a host, optional port and path, and no credentials, query or fragment"
-  endpoint_scheme="${BASH_REMATCH[1]}"
-  endpoint_host="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$endpoint_scheme" == http && -n "$model_key_secret" ]] &&
-    ! [[ "$endpoint_host" == localhost ||
-      "$endpoint_host" =~ ^127\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$ ]]; then
-    die "--model-key-secret sends a key to the endpoint, so --model-endpoint must use https:// (plain http:// is allowed only for loopback addresses)"
+  if [[ "${BASH_REMATCH[1]}" == http && -n "$model_key_secret" ]]; then
+    die "--model-key-secret sends a key to the endpoint, so --model-endpoint must use https://"
   fi
 fi
 if [[ "$oauth_private" == 1 || "$oauth_workflow" == 1 || -n "$oauth_client_id" ]]; then

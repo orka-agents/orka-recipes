@@ -208,9 +208,9 @@ kubectl -n orka-system create secret generic my-model-key --from-file=token=/dev
 The relay reads the key from the Secret and adds it to each request as both
 `Authorization: Bearer <key>` and `x-api-key: <key>`, replacing whatever the
 caller sent. Because the key travels with every request, `setup.sh` refuses a
-plain `http://` endpoint together with `--model-key-secret`, except on a
-loopback address (`localhost` or `127.x.x.x`). The agents never see it. The relay accepts calls only from the
-provider proxy (a NetworkPolicy, on a cluster that enforces them) and is not
+plain `http://` endpoint together with `--model-key-secret`: a keyed endpoint
+must use `https://`. The agents never see the key. The relay accepts calls only
+from the provider proxy (a NetworkPolicy, on a cluster that enforces them) and is not
 reachable from outside the cluster. To use a gateway that already runs in the
 cluster and needs no key, `--gateway-url http://<service>.<namespace>.svc:<port>`
 points the provider proxy at its Service directly.
