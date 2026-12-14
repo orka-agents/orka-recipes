@@ -6,8 +6,9 @@
 #   ./app-token.sh                    # the shared GitHub App, for the App badge
 #   ./app-token.sh --client-id Iv23liExampleClientId   # your own GitHub App
 #
-# Both tokens expire after 8 hours (the OAuth sign-in asks for offline_access),
-# so each also installs a CronJob that renews it.
+# When GitHub's reply carries a refresh token, the access token expires (8 hours)
+# and the script installs a CronJob that renews it. Without one, the token does
+# not expire and nothing is renewed.
 #
 # Run ./app-token.sh --help for the options. setup.sh runs this after installing
 # Orka (setup.sh --github-app-client-id for the App mode).
@@ -48,9 +49,10 @@ ever used.
 With --oauth it signs in to the shared OAuth App "Orka Assist" (or your own
 OAuth App with --client-id). The token acts as you and is limited to the
 scopes you approve: public_repo by default, plus repo with --private and
-workflow with --workflow. It also asks for offline_access, so the token lasts 8
-hours and comes with a refresh token that the renewal CronJob uses. If GitHub
-returns no refresh token, it warns and stores a non-expiring token.
+workflow with --workflow. It also asks for offline_access. If GitHub's reply
+carries a refresh token, the token expires (after 8 hours) and the renewal
+CronJob renews it. If it carries none, the token does not expire until you
+revoke it, nothing is renewed, and the script says so.
 
 Without --oauth it signs in to a GitHub App, so Orka's actions show your avatar
 with the App's badge: the shared App by default, or your own with --client-id.
@@ -75,6 +77,8 @@ Options:
   --no-refresh-cronjob  store the tokens but do not install the renewal CronJob
   --refresh             renew the stored token once if it expires soon; this is
                         what the CronJob runs
+  --stop-renewal        delete the renewal CronJob, its Jobs and the refresh
+                        Secret, and store nothing (setup.sh --gh-token runs this)
   -h, --help            show this help
 
 Environment: APP_TOKEN_GITHUB_URL and APP_TOKEN_API_URL replace
@@ -96,6 +100,7 @@ while [[ $# -gt 0 ]]; do
     --context) context="${2:?--context needs a value}"; shift 2 ;;
     --no-refresh-cronjob) install_cronjob=0; shift ;;
     --refresh) mode="refresh"; shift ;;
+    --stop-renewal) mode="stop-renewal"; shift ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
@@ -327,7 +332,7 @@ verify_token() {
 
 install_refresh_cronjob() {
   local manifest
-  manifest="$(sed -e "s/\\bgithub-as-me\\b/$token_secret/g" \
+  manifest="$(sed -e "s/github-as-me/$token_secret/g" \
     -e "s/^\\( *namespace:\\) orka-system\$/\\1 $namespace/" \
     -e "s/APP_CLIENT_ID_PLACEHOLDER/$client_id/" "$here/manifests/app-token-refresh.yaml")"
   [[ "$(grep -c "^ *namespace: $namespace\$" <<<"$manifest")" -ge 4 ]] ||
@@ -375,27 +380,51 @@ refresh_once() {
   log "Renewed the access token in $namespace/$token_secret"
 }
 
-# A renewal job left from the App mode would write an App token back over an
-# OAuth token, so switching to OAuth removes it and the refresh Secret.
-drop_app_renewal() {
-  kc -n "$namespace" delete cronjob app-token-refresh --ignore-not-found >/dev/null 2>&1 ||
-    log "warning: could not check for the App renewal CronJob app-token-refresh; delete it if it exists"
-  kc -n "$namespace" delete secret "$refresh_secret" --ignore-not-found >/dev/null 2>&1 ||
-    log "warning: could not check for the Secret $refresh_secret; delete it if it exists"
+# Stop any renewal before a new token is stored. A renewal CronJob or Job left
+# from an earlier sign-in, App or OAuth, would otherwise write its own token
+# back over the new one. Deleting the CronJob in the foreground also deletes
+# its Jobs; the new token is stored only once no renewal Pod is left running.
+stop_renewal() {
+  local left="" attempt
+  kc -n "$namespace" delete cronjob app-token-refresh --ignore-not-found \
+    --cascade=foreground --wait=true --timeout=120s >/dev/null ||
+    die "could not delete the renewal CronJob $namespace/app-token-refresh; delete it and sign in again"
+  kc -n "$namespace" delete jobs -l app.kubernetes.io/name=app-token-refresh --ignore-not-found \
+    --cascade=foreground --wait=true --timeout=120s >/dev/null ||
+    die "could not delete the renewal Jobs in $namespace; delete them and sign in again"
+  for attempt in $(seq 1 60); do
+    left="$(kc -n "$namespace" get pods -l app.kubernetes.io/name=app-token-refresh \
+      --field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)" ||
+      die "could not check for renewal Pods in $namespace"
+    [[ -z "$left" ]] && return 0
+    sleep 2
+  done
+  die "a renewal Pod is still running in $namespace ($left); wait for it to finish and sign in again"
+}
+
+# Without a refresh token there is nothing to renew, so the refresh Secret from
+# an earlier sign-in goes too.
+drop_refresh_secret() {
+  kc -n "$namespace" delete secret "$refresh_secret" --ignore-not-found >/dev/null ||
+    die "could not delete the Secret $namespace/$refresh_secret; delete it and sign in again"
 }
 
 login() {
-  local reply access refresh granted
+  local reply access refresh granted check
   kc version --request-timeout=15s >/dev/null 2>&1 || die "cannot reach the cluster; check your kubectl context"
   kc get namespace "$namespace" >/dev/null 2>&1 || die "namespace $namespace does not exist; install Orka first"
+  for check in "delete cronjobs" "delete jobs" "list pods" "delete secrets"; do
+    # shellcheck disable=SC2086 # verb and resource, split on purpose
+    [[ "$(kc -n "$namespace" auth can-i $check 2>/dev/null || true)" == yes ]] ||
+      die "you cannot $check in $namespace, which replacing the stored token needs"
+  done
   reply="$(device_login)"
   access="$(jq -r '.access_token' <<<"$reply")"
   refresh="$(jq -r '.refresh_token // empty' <<<"$reply")"
   granted="$(jq -r '.scope // ""' <<<"$reply")"
   verify_token "$access" "$granted"
-  if [[ "$oauth" == 1 && -z "$refresh" ]]; then
-    drop_app_renewal
-  fi
+  stop_renewal
+  [[ -n "$refresh" ]] || drop_refresh_secret
   log "Storing the token in Secret $namespace/$token_secret"
   store_tokens "$access" "$refresh" "$(jq -r '.expires_in // 28800' <<<"$reply")" \
     "$(jq -r '.refresh_token_expires_in // 15897600' <<<"$reply")"
@@ -432,6 +461,9 @@ EOF
 
 if [[ "$mode" == "refresh" ]]; then
   refresh_once
+elif [[ "$mode" == "stop-renewal" ]]; then
+  stop_renewal
+  drop_refresh_secret
 else
   exec </dev/null
   login

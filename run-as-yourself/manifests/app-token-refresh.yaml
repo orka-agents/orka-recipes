@@ -7,7 +7,7 @@
 #     app.kubernetes.io/part-of=orka-run-as-yourself
 #   kubectl apply -f manifests/app-token-refresh.yaml   # after setting the Client ID
 #
-# GitHub's user access tokens last 8 hours. Every 15 minutes this Job checks
+# Expiring user access tokens last 8 hours. Every 15 minutes this Job checks
 # the expiry kept in the refresh Secret, and within an hour of it trades the
 # refresh token for a new pair and writes both back. A device-flow token needs
 # no client secret to refresh. Each use of a refresh token replaces it, and the
@@ -75,6 +75,10 @@ spec:
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: orka-run-as-yourself
+        app.kubernetes.io/name: app-token-refresh
     spec:
       backoffLimit: 2
       activeDeadlineSeconds: 300

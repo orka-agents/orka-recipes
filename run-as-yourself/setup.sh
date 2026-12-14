@@ -64,7 +64,8 @@ Model gateway (pick one; the default installs Vekil):
   --model-key-secret NAME
                         with --model-endpoint, an existing Secret in the Orka
                         namespace that holds the endpoint's key; the relay sends
-                        it as "Authorization: Bearer" and "x-api-key"
+                        it as "Authorization: Bearer" and "x-api-key", so the
+                        endpoint must use https://
   --model-key-secret-key KEY
                         the key inside that Secret (default: token)
   --gateway-url URL     a gateway Service inside the cluster, such as
@@ -137,14 +138,25 @@ command -v kubectl >/dev/null 2>&1 || die "kubectl is required"
 [[ "$model_key_secret_key" =~ ^[A-Za-z0-9._-]+$ ]] || die "--model-key-secret-key must be a Secret key name"
 if [[ -n "$model_endpoint" ]]; then
   model_endpoint="${model_endpoint%/}"
-  [[ "$model_endpoint" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
+  [[ "$model_endpoint" =~ ^(https?)://([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--model-endpoint must be an http(s) URL with a host, optional port and path, and no credentials, query or fragment"
+  endpoint_scheme="${BASH_REMATCH[1]}"
+  endpoint_host="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$endpoint_scheme" == http && -n "$model_key_secret" ]] &&
+    ! [[ "$endpoint_host" == localhost || "$endpoint_host" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    die "--model-key-secret sends a key to the endpoint, so --model-endpoint must use https:// (plain http:// is allowed only for loopback addresses)"
+  fi
 fi
 if [[ "$oauth_private" == 1 || "$oauth_workflow" == 1 || -n "$oauth_client_id" ]]; then
   [[ "$cred_mode" == oauth ]] || die "--private, --workflow and --oauth-client-id belong to the OAuth sign-in; do not combine them with --gh-token, --github-app-client-id or --no-token"
 fi
 if [[ "$install_orka" == 1 ]]; then
   command -v helm >/dev/null 2>&1 || die "helm is required"
+fi
+if [[ "$cred_mode" != none ]]; then
+  for tool in curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+  done
 fi
 
 kc() {
@@ -186,6 +198,10 @@ write_token_secret() {
 
 store_github_token() {
   local role
+  local -a stop_args=(--stop-renewal --namespace "$orka_namespace" --token-secret "$token_secret")
+  [[ -z "$context" ]] || stop_args+=(--context "$context")
+  log "Removing any token renewal left from an earlier sign-in"
+  bash "$here/app-token.sh" "${stop_args[@]}"
   log "Storing the token in Secret $orka_namespace/$token_secret"
   write_token_secret "$token_secret"
   for role in read publication-read push forge; do

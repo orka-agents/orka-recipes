@@ -27,6 +27,7 @@ signing_key_secret=""
 read_with_token="auto"
 wait_task=0
 post_comment=0
+resolve_threads=0
 dry_run=0
 force=0
 any_author=0
@@ -57,9 +58,15 @@ and, if the agent changes anything, Orka's publisher pushes one commit to the
 head branch with the token in github-as-me. The agent never sees the token.
 
 The second form does the same for each of your own open, non-draft pull
-requests in the repository, skipping heads that already have a Task. With
---schedule it installs an in-cluster CronJob that repeats this as you; it
-needs no label and no rights on the repository beyond your own pull requests.
+requests in the repository. It skips, with one line each, heads that already
+have a Task and heads that need nothing: no failed check, no unresolved bot
+review thread and no conflict with the base. With --schedule it installs an
+in-cluster CronJob that repeats this as you; it needs no label and no rights
+on the repository beyond your own pull requests.
+
+For a pull request that conflicts with its base, a run first pushes a backup
+branch, backup/<branch>-<short sha>, to the head repository with your sign-in,
+when that repository is your own.
 
 The third form shepherds every open pull request in the repository that has
 the label "shepherd", on a schedule, through an Orka RepositoryMonitor that
@@ -94,6 +101,10 @@ Options:
   --task NAME               with --wait, wait for this existing Task
   --comment                 with --wait, post the summary as one comment on
                             the pull request with your gh login
+  --resolve-threads         with --wait, after the run's commit has landed on
+                            the pull request branch, reply to and resolve the
+                            bot review threads that the run fixed, with your gh
+                            login. Threads it declined or did not touch stay open
   --shadow                  look only: review each pull request and plan the
                             changes, but publish nothing. The Task gets a
                             read-only checkout and no write credential; no
@@ -136,6 +147,7 @@ while [[ $# -gt 0 ]]; do
     --wait) wait_task=1; shift ;;
     --task) wait_only_task="${2:?--task needs a Task name}"; shift 2 ;;
     --comment) post_comment=1; shift ;;
+    --resolve-threads) resolve_threads=1; shift ;;
     --shadow) shadow=1; shift ;;
     --suspend) suspend=1; shift ;;
     --timeout) timeout="${2:?--timeout needs a value}"; shift 2 ;;
@@ -165,6 +177,7 @@ else
 fi
 if [[ "$shadow" == 1 ]]; then
   [[ "$post_comment" == 0 ]] || die "--shadow publishes nothing, so it cannot post a comment"
+  [[ "$resolve_threads" == 0 ]] || die "--shadow publishes nothing, so it cannot resolve review threads"
   [[ -z "$schedule" || -n "$mine_repo" ]] || die "--shadow is not available for the labelled monitor, which repairs pull requests; use --mine"
   agent="pr-shepherd-shadow"
   [[ -n "$playbook" ]] || playbook="$here/playbook-shadow.md"
@@ -187,6 +200,7 @@ case "$update_strategy" in merge | rebase) ;; *) die "--update-strategy must be 
 [[ "$timeout" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ && "$timeout" =~ [1-9] ]] ||
   die "--timeout must look like 45m, 2h, 1h30m or 900s"
 [[ "$post_comment" == 0 || "$wait_task" == 1 ]] || die "--comment needs --wait"
+[[ "$resolve_threads" == 0 || "$wait_task" == 1 ]] || die "--resolve-threads needs --wait"
 [[ -n "$token_file" || -f "$playbook" ]] || die "playbook not found: $playbook"
 
 if [[ -n "$token_file" ]]; then
@@ -295,7 +309,7 @@ github_query() {
         ... on CheckRun { name status conclusion detailsUrl
           annotations(first: 10) { nodes { path annotationLevel message location { start { line } end { line } } } } }
         ... on StatusContext { context state targetUrl description } } } } } } }
-      reviewThreads(first: 100) { nodes { isResolved isOutdated path line
+      reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
         comments(first: 10) { nodes { author { __typename login } body } } } }
       reviews(last: 30) { nodes { author { __typename login } state body } }
     }
@@ -305,28 +319,103 @@ github_query() {
     '{owner: $owner, repo: $repo, number: $number}')"
 }
 
-gh_graphql() {
-  local query="$1" vars="$2" response body key type value
-  local -a args
+# GitHub refuses an OAuth app's token in an organization that restricts OAuth
+# apps, or that enforces SAML single sign-on, with a 403 whose message says so.
+restriction_re='OAuth App access restrictions|SAML enforcement|single sign-on'
+
+restricted_help() {
+  if [[ "${2:-}" == gh ]]; then
+    cat >&2 <<EOF
+
+GitHub refused your gh login for $1: the organization restricts which OAuth
+apps can reach its repositories, or requires single sign-on. Ask an owner of
+$1 to approve GitHub CLI, or, for single sign-on, run gh auth refresh and
+authorize $1, then run this again.
+EOF
+    return 0
+  fi
+  cat >&2 <<EOF
+
+GitHub refused the token Orka holds for $1: the organization restricts which
+OAuth apps can reach its repositories, or requires single sign-on. With the
+default sign-in, that token is Orka Assist's. Either:
+
+  - ask an owner of $1 to approve the Orka Assist OAuth app (organization
+    settings, Third-party access, OAuth app policy), then run this again; or
+  - if the message mentions SAML or single sign-on, authorize the token for $1:
+    GitHub, Settings, Applications, Authorized OAuth Apps, Orka Assist, Grant; or
+  - store a token the organization already allows:
+      gh auth token | ./setup.sh --only-token --gh-token
+    That is GitHub CLI's token. With its default scopes (repo, read:org, gist)
+    it reaches every repository you can, private ones included: broader than
+    Orka Assist's public_repo.
+EOF
+}
+
+# Run a GraphQL query as you. Sets gh_reply, or gh_error and returns 1.
+gh_error=""
+gh_reply=""
+gh_graphql_try() {
+  local query="$1" vars="$2" response body
+  gh_error=""
+  gh_reply=""
   if [[ -n "$token_file" ]]; then
     { set +x; } 2>/dev/null
     body="$(mktemp)"
     jq -n --arg query "$query" --argjson variables "$vars" '{query: $query, variables: $variables}' >"$body"
     response="$(printf 'Authorization: bearer %s\n' "$(<"$token_file")" |
-      curl -fsS -H @- -H 'Content-Type: application/json' --data-binary @"$body" \
-        "$github_api_url/graphql")" || { unlink "$body"; die "the GitHub API refused the request"; }
+      curl -sS -H @- -H 'Content-Type: application/json' --data-binary @"$body" \
+        "$github_api_url/graphql")" || response=""
     unlink "$body"
   else
-    args=(api graphql -f "query=$query")
-    while IFS=$'\t' read -r key type value; do
-      if [[ "$type" == number ]]; then args+=(-F "$key=$value"); else args+=(-f "$key=$value"); fi
-    done < <(jq -r 'to_entries[] | [.key, (.value | type), (.value | tostring)] | @tsv' <<<"$vars")
-    response="$(gh "${args[@]}")" || die "gh could not query GitHub"
+    response="$(jq -n --arg query "$query" --argjson variables "$vars" '{query: $query, variables: $variables}' |
+      gh api graphql --input - 2>/dev/null)" || true
+  fi
+  if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$response"; then
+    gh_error="the GitHub API refused the request or could not be reached"
+    return 1
   fi
   if jq -e '(.errors // []) | length > 0' >/dev/null <<<"$response"; then
-    die "GitHub returned: $(jq -r '[.errors[].message] | join("; ")' <<<"$response")"
+    gh_error="$(jq -r '[.errors[].message] | join("; ")' <<<"$response")"
+    return 1
   fi
-  printf '%s\n' "$response"
+  if jq -e 'has("message") and (has("data") | not)' >/dev/null <<<"$response"; then
+    gh_error="$(jq -r '.message' <<<"$response")"
+    return 1
+  fi
+  gh_reply="$response"
+}
+
+gh_graphql() {
+  if ! gh_graphql_try "$@"; then
+    if [[ "$gh_error" =~ $restriction_re ]]; then
+      restricted_help "${owner:-the organization}" "$([[ -n "$token_file" ]] || echo gh)"
+    fi
+    die "GitHub returned: $gh_error"
+  fi
+  printf '%s\n' "$gh_reply"
+}
+
+# Call GitHub's REST API as you: $1 method, $2 path, $3 optional JSON body.
+# Prints the reply and returns 0 only for a 2xx status.
+gh_rest() {
+  local method="$1" path="$2" data="${3:-}" body code
+  if [[ -n "$token_file" ]]; then
+    { set +x; } 2>/dev/null
+    body="$(mktemp)"
+    local -a extra=()
+    [[ -z "$data" ]] || extra=(-H 'Content-Type: application/json' --data-binary "$data")
+    code="$(printf 'Authorization: Bearer %s\n' "$(<"$token_file")" |
+      curl -sS -o "$body" -w '%{http_code}' -X "$method" -H @- \
+        -H 'Accept: application/vnd.github+json' ${extra[@]+"${extra[@]}"} "$github_api_url/$path")" || code="000"
+    cat "$body"
+    unlink "$body"
+    [[ "$code" == 2[0-9][0-9] ]]
+  elif [[ -n "$data" ]]; then
+    gh api -X "$method" "$path" --input - <<<"$data" 2>/dev/null
+  else
+    gh api -X "$method" "$path" 2>/dev/null
+  fi
 }
 
 # shellcheck disable=SC2016 # a jq program, not shell expansions
@@ -342,12 +431,14 @@ def isbot: (.author.__typename == "Bot") and
   (($bots | length) == 0 or ((.author.login | sub("\\[bot\\]$"; "")) as $l
     | any($bots[]; sub("\\[bot\\]$"; "") == $l)));
 def checkname: (.name // .context // "unnamed") | field(100);
+def bot_threads($me): .reviewThreads.nodes | map(select((.isResolved | not) and (.comments.nodes[0] | isbot))
+  | .comments.nodes |= map(select(isbot or .author.login == $me)));
+def thread_ids: .data as $d | $d.repository.pullRequest | bot_threads($d.viewer.login) | .[0:30] | map(.id);
 def shepherd_prompt:
   .data as $d | $d.repository.pullRequest as $pr | ($d.viewer.login) as $me
   | ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // []) as $checks
   | ([$pr.baseRef.target.statusCheckRollup.contexts.nodes[]? | select(failed) | checkname]) as $basefail
-  | ($pr.reviewThreads.nodes | map(select((.isResolved | not) and (.comments.nodes[0] | isbot))
-      | .comments.nodes |= map(select(isbot or .author.login == $me)))) as $threads
+  | ($pr | bot_threads($me)) as $threads
   | ($pr.reviews.nodes | map(select(isbot and ((.body // "") | length) > 0))) as $reviews
   | (if $pr.mergeStateStatus == "BEHIND" then "behind its base"
      elif $pr.mergeable == "CONFLICTING" or $pr.mergeStateStatus == "DIRTY" then "conflicting with its base"
@@ -366,6 +457,16 @@ def shepherd_prompt:
     "From a fork: \(if $pr.isCrossRepository then "yes" else "no" end)",
     "Branch state: \($branch) (mergeable \($pr.mergeable), merge state \($pr.mergeStateStatus))",
     "",
+    ( if $conflict == null then empty else
+        "## Merge conflict",
+        "The branch conflicts with its base. You cannot resolve that here: Orka publishes one commit on top of the head commit, not a merge.",
+        (if $conflict.backup != "" then "Backup of the head commit, made before this run: branch \($conflict.backup | field(300)) in \($conflict.headRepo) at \($pr.headRefOid | short)."
+         else "No backup branch was made." end),
+        "Files changed on both sides since the branch point (the conflicts are among them):",
+        (if ($conflict.files | length) == 0 then "- unknown" else ($conflict.files[0:50][] | "- " + field(300)) end),
+        "Commands for the author:",
+        ($conflict.commands | quoted),
+        "" end ),
     "## Failing checks on the head commit",
     ( [$checks[] | select(failed)] as $f
       | if ($f | length) == 0 then "None." else
@@ -382,15 +483,21 @@ def shepherd_prompt:
     "",
     "## Unresolved review threads from bots",
     ( if ($threads | length) == 0 then "None." else
-        ($threads[0:30][] | "### \(.path // "" | field(200)):\(.line // "file")\(if .isOutdated then " (outdated)" else "" end)",
-          (.comments.nodes[] | "\(.author.login) wrote:\n\(.body | quoted)")) end ),
+        ($threads[0:30] | to_entries[] | .key as $i | .value
+          | "### T\($i + 1): \(.path // "" | field(200)):\(.line // "file")\(if .isOutdated then " (outdated)" else "" end)",
+            (.comments.nodes[] | "\(.author.login) wrote:\n\(.body | quoted)")) end ),
     "",
     "## Reviews from bots",
     ( if ($reviews | length) == 0 then "None." else
         ($reviews[-10:][] | "### \(.author.login) (\(.state))\n\(.body | quoted)") end ),
     "",
     (if $shadow then "Follow your PR shepherd shadow playbook. The checkout is read-only and nothing you do is published; describe the changes you would make."
-     else "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName | field(200)) as one commit." end)
+     else "Follow your PR shepherd playbook. Orka commits the changes you leave in the checkout and pushes them to \($pr.headRefName | field(200)) as one commit.",
+       "",
+       "End your reply, after the summary, with a shepherd-threads block that lists, by their T number, only the review threads above that you fixed in this run and checked. Leave out every thread you declined or did not change. Use an empty list when there are none:",
+       "```shepherd-threads",
+       "{\"fixed\": [{\"thread\": \"T1\", \"reason\": \"one line: what you changed\"}]}",
+       "```" end)
   ] | join("\n");
 '
 
@@ -402,7 +509,9 @@ task_jq='{
     labels: ({"app.kubernetes.io/part-of": "orka-run-as-yourself", "orka-run-as-yourself/pr-number": $number,
       "orka-run-as-yourself/head-sha": $sha, "orka-run-as-yourself/repo": $repolabel}
       + (if $shadow then {"orka-run-as-yourself/mode": "shadow"} else {} end)),
-    annotations: {"orka-run-as-yourself/pull-request": $url}
+    annotations: ({"orka-run-as-yourself/pull-request": $url}
+      + (if $shadow then {} else {"orka-run-as-yourself/review-threads": (thread_ids | tojson)} end)
+      + (if $conflict != null and $conflict.backup != "" then {"orka-run-as-yourself/backup-branch": $conflict.backup} else {} end))
   },
   spec: {
     type: "agent",
@@ -448,9 +557,110 @@ commit_identity() {
   esac
 }
 
+# The stored token, as a request header on stdout, for checks made with it.
+stored_token_header() {
+  { set +x; } 2>/dev/null
+  if [[ -n "$token_file" ]]; then
+    printf 'Authorization: Bearer %s\n' "$(<"$token_file")"
+  else
+    printf 'Authorization: Bearer %s\n' \
+      "$(kc -n "$namespace" get secret "$token_secret" -o json | jq -r '.data.token // "" | @base64d')"
+  fi
+}
+
+# Before the first push to a repository you do not own, such as one of an
+# organization, check with the stored token that GitHub lets it push there. An
+# organization that restricts OAuth apps refuses it.
+check_push_access() {
+  local target="$1" body code reply push header
+  [[ "$dry_run" == 0 ]] || return 0
+  header="$(stored_token_header)"
+  if [[ "$header" == "Authorization: Bearer " ]]; then
+    log "note: could not read the token in Secret $namespace/$token_secret to check its access to $target"
+    return 0
+  fi
+  body="$(mktemp)"
+  code="$(printf '%s\n' "$header" | curl -sS -o "$body" -w '%{http_code}' -H @- \
+    -H 'Accept: application/vnd.github+json' "$github_api_url/repos/$target")" || code="000"
+  header=""
+  reply="$(cat "$body")"
+  unlink "$body"
+  if [[ "$code" != 2?? && "$(jq -r '.message // ""' <<<"$reply" 2>/dev/null || true)" =~ $restriction_re ]]; then
+    restricted_help "${target%%/*}"
+    die "the token in Secret $namespace/$token_secret cannot reach $target"
+  fi
+  case "$code" in
+    2??)
+      push="$(jq -r '.permissions.push // "unknown"' <<<"$reply" 2>/dev/null || echo unknown)"
+      [[ "$push" != false ]] ||
+        die "the token in Secret $namespace/$token_secret cannot push to $target, so the run's push would be refused"
+      ;;
+    401) die "GitHub does not accept the token in Secret $namespace/$token_secret; sign in again: ./setup.sh --only-token" ;;
+    403 | 404) die "the token in Secret $namespace/$token_secret cannot reach $target (HTTP $code). For a private repository, sign in with ./setup.sh --only-token --private" ;;
+    *) log "note: could not check the token's access to $target (HTTP $code); trying anyway" ;;
+  esac
+}
+
+# Push a backup branch at the head commit to the head repository with your
+# sign-in, and check that it points there. A new branch only: an existing one
+# that points elsewhere is left alone. Prints the branch name.
+make_backup() {
+  local target="$1" ref="$2" sha="$3" reply got
+  if ! gh_rest POST "repos/$target/git/refs" \
+    "$(jq -nc --arg ref "refs/heads/$ref" --arg sha "$sha" '{ref: $ref, sha: $sha}')" >/dev/null; then
+    log "note: could not create $ref in $target; checking whether it exists already"
+  fi
+  if ! reply="$(gh_rest GET "repos/$target/git/ref/heads/$(jq -rn --arg r "$ref" '$r | split("/") | map(@uri) | join("/")')")"; then
+    log "warning: could not make the backup branch $ref in $target"
+    return 1
+  fi
+  got="$(jq -r '.object.sha // empty' <<<"$reply" 2>/dev/null || true)"
+  if [[ "$got" != "$sha" ]]; then
+    log "warning: $ref in $target points at ${got:-nothing}, not $sha; leaving it alone"
+    return 1
+  fi
+  log "Backed up ${sha:0:12} as $ref in $target"
+  printf '%s' "$ref"
+}
+
+# Files that both the pull request and its base changed since they parted, from
+# GitHub's compare API: the merge conflicts are among them.
+conflict_files() {
+  local base_sha="$1" sha="$2" base_side pr_side
+  base_side="$(gh_rest GET "repos/$owner/$repo/compare/$sha...$base_sha")" || { printf '[]'; return 0; }
+  pr_side="$(gh_rest GET "repos/$owner/$repo/compare/$base_sha...$sha")" || { printf '[]'; return 0; }
+  jq -n --argjson a "$base_side" --argjson b "$pr_side" '
+    def names: [.files[]? | .filename, (.previous_filename // empty)] | unique;
+    ($a | names) as $x | $b | names | map(. as $f | select(any($x[]; . == $f)))' 2>/dev/null || printf '[]'
+}
+
+# For a pull request that conflicts with its base: the backup branch, the files
+# both sides changed, and the commands to merge by hand, as JSON for the prompt.
+prepare_conflict() {
+  local pr_json="$1" target="$2" branch="$3" sha="$4" viewer="$5" base base_sha backup="" ref files commands
+  base="$(jq -r '.data.repository.pullRequest.baseRefName' <<<"$pr_json")"
+  base_sha="$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")"
+  ref="backup/$branch-${sha:0:7}"
+  if [[ "${target%%/*}" != "$viewer" ]]; then
+    log "note: no backup branch: $target is not your own repository, and the run does not rewrite the branch"
+  elif [[ "$dry_run" == 1 ]]; then
+    log "dry run: would push the backup branch $ref to $target"
+  else
+    backup="$(make_backup "$target" "$ref" "$sha")" || backup=""
+  fi
+  files="$(conflict_files "$base_sha" "$sha")"
+  commands="git switch $(printf '%q' "$branch")
+git pull --ff-only https://github.com/$target.git $(printf '%q' "$branch")
+git fetch https://github.com/$owner/$repo.git $(printf '%q' "$base")
+git merge FETCH_HEAD   # resolve the conflicts, run the checks, git commit
+git push               # one merge commit on top; no force push"
+  jq -n --arg backup "$backup" --arg headRepo "$target" --argjson files "$files" --arg commands "$commands" \
+    '{backup: $backup, headRepo: $headRepo, files: $files, commands: $commands}'
+}
+
 create_task() {
   local pr_json name existing same="" viewer author head_repo head_url sha branch private repo_label pr_url
-  local author_name="" author_email="" message read=false
+  local author_name="" author_email="" message read=false conflict=null
   log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
   jq -e '.data.repository.pullRequest != null' >/dev/null <<<"$pr_json" ||
@@ -520,6 +730,15 @@ create_task() {
       name="$(dns_name "${name:0:52}-$(date +%s)")"
     fi
   fi
+  if [[ "$shadow" == 0 && "${head_repo%%/*}" != "$viewer" ]]; then
+    check_push_access "$head_repo"
+  fi
+  conflict=null
+  if [[ "$shadow" == 0 ]] && jq -e '.data.repository.pullRequest | .mergeable == "CONFLICTING" or .mergeStateStatus == "DIRTY"' \
+    >/dev/null <<<"$pr_json"; then
+    log "#$number conflicts with its base"
+    conflict="$(prepare_conflict "$pr_json" "$head_repo" "$branch" "$sha" "$viewer")"
+  fi
   task_name="$name"
   created_task=1
 
@@ -529,7 +748,7 @@ create_task() {
     --arg repo "$head_url" --arg sha "$sha" --arg branch "$branch" --arg secret "$token_secret" \
     --argjson read "$read" --arg author "$author_name" --arg email "$author_email" \
     --arg message "$message" --arg signing "$signing_key_secret" --arg number "$number" \
-    --arg repolabel "$repo_label" \
+    --arg repolabel "$repo_label" --argjson conflict "$conflict" \
     --argjson bots "$(bots_json)" --argjson citext "$([[ "$ci_text" == 1 ]] && echo true || echo false)" \
     --argjson shadow "$([[ "$shadow" == 1 ]] && echo true || echo false)" \
     "$prompt_defs $task_jq" <<<"$pr_json" |
@@ -537,7 +756,7 @@ create_task() {
 }
 
 wait_for_task() {
-  local deadline phase="" last="" delivery task_timeout seconds
+  local task_json deadline phase="" last="" delivery task_timeout seconds
   task_timeout="$(kc -n "$namespace" get task "$task_name" -o jsonpath='{.spec.timeout}' 2>/dev/null || true)"
   if ! seconds="$(duration_seconds "$task_timeout")"; then
     [[ -z "$task_timeout" ]] || log "note: cannot read the Task's timeout '$task_timeout'; using $timeout"
@@ -556,10 +775,13 @@ wait_for_task() {
     (($(date +%s) < deadline)) || die "timed out waiting for Task $namespace/$task_name"
     sleep 10
   done
-  kc -n "$namespace" get task "$task_name" -o json |
-    jq -r '(.status.execution // {} | select(.outcome != null and .outcome != "Succeeded")
+  task_json="$(kc -n "$namespace" get task "$task_name" -o json)"
+  jq -r '(.status.execution // {} | select(.outcome != null and .outcome != "Succeeded")
         | "Execution: \(.outcome)\(if .reason then " (\(.reason))" else "" end)\(if .message then ": \(.message)" else "" end)"),
-      (.status.delivery // {} | "Delivery: \(.outcome // .state // "none")\(if .reason then " (\(.reason))" else "" end)\(if .message then ": \(.message)" else "" end)\(if .outcome == "VerifiedExact" then "\nPushed \(.verifiedRemoteSHA) to \(.branch)" elif .verifiedRemoteSHA then "\nRemote branch is at \(.verifiedRemoteSHA)" else "" end)")' >&2
+      (.status.delivery // {} | "Delivery: \(.outcome // .state // "none")\(if .reason then " (\(.reason))" else "" end)\(if .message then ": \(.message)" else "" end)\(if .outcome == "VerifiedExact" then "\nPushed \(.verifiedRemoteSHA) to \(.branch)" elif .verifiedRemoteSHA then "\nRemote branch is at \(.verifiedRemoteSHA)" else "" end)")' <<<"$task_json" >&2
+  if [[ "$(jq -r '[.status.delivery.reason, .status.delivery.message, .status.execution.message] | map(. // "") | join(" ")' <<<"$task_json")" =~ $restriction_re ]]; then
+    restricted_help "$(jq -r '.spec.workspace.publicationGitRepo // "" | sub("^https://github.com/"; "") | split("/")[0]' <<<"$task_json")"
+  fi
   task_phase="$phase"
 }
 
@@ -700,24 +922,70 @@ your pull requests in $owner/$repo that you want shepherded, and
 EOF
 }
 
-mine_run() {
-  local list_json number rc created=0 skipped=0 failed=0
-  local -a numbers=()
-  log "Listing your open pull requests in $owner/$repo"
+# shellcheck disable=SC2016 # a jq program, not shell expansions
+gate_defs='
+def running: (.status // "COMPLETED") != "COMPLETED" or ((.state // "") | IN("PENDING", "EXPECTED"));
+def gate:
+  (.commits.nodes[0].commit.statusCheckRollup // {}) as $r
+  | ($r.contexts.nodes // []) as $c
+  | ([$c[] | select(failed)] | length) as $nfail
+  | ([$c[] | select(running)] | length) as $nrun
+  | ([.reviewThreads.nodes[]? | select((.isResolved | not) and (.comments.nodes[0] | isbot))] | length) as $nthreads
+  | (.mergeable == "CONFLICTING" or .mergeStateStatus == "DIRTY") as $conflict
+  | ($nfail > 0 or (($r.state // "") | IN("FAILURE", "ERROR"))) as $failing
+  | if $failing then {act: "run"}
+    elif $nthreads > 0 then {act: "run"}
+    elif $conflict then {act: "run"}
+    elif .mergeable == "UNKNOWN" then {act: "recheck", why: "GitHub has not worked out yet whether it conflicts; the next run checks again"}
+    else {act: "skip", why: ("checks "
+        + (if ($c | length) == 0 then "none reported" else "\($c | length - $nrun) passed or skipped" + (if $nrun > 0 then ", \($nrun) still running, none failed" else "" end) end)
+        + "; no unresolved bot review threads; no conflict with the base"
+        + (if .mergeStateStatus == "BEHIND" then " (behind its base, which a run cannot change)" else "" end))}
+    end;
+'
+
+mine_list() {
   # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
-  list_json="$(gh_graphql 'query($q: String!) {
+  gh_graphql 'query($q: String!) {
     viewer { login }
     search(query: $q, type: ISSUE, first: 100) { issueCount nodes { ... on PullRequest {
-      number isDraft author { login } repository { nameWithOwner } } } } }' \
-    "$(jq -n --arg q "repo:$owner/$repo is:pr is:open draft:false author:@me" '{q: $q}')")"
-  while IFS= read -r number; do
-    [[ -n "$number" ]] && numbers+=("$number")
-  done < <(jq -r --arg repo "$owner/$repo" '
+      number isDraft author { login } repository { nameWithOwner }
+      headRefOid mergeable mergeStateStatus
+      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+        __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } }
+      reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { __typename login } } } } }
+    } } } }' \
+    "$(jq -n --arg q "repo:$owner/$repo is:pr is:open draft:false author:@me" '{q: $q}')"
+}
+
+# One line per open pull request of yours: number, then run, skip or recheck,
+# then the reason. The gate costs one GitHub query and no model tokens.
+mine_gate() {
+  jq -r --arg repo "$owner/$repo" --argjson bots "$(bots_json)" \
+    --argjson citext false --argjson shadow false --argjson conflict null "$prompt_defs $gate_defs"'
     .data.viewer.login as $me | .data.search.nodes[]
     | select(.number != null and (.isDraft | not) and .author.login == $me
         and (.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
-    | .number' <<<"$list_json")
-  log "Found ${#numbers[@]} open pull requests of yours"
+    | gate as $g | [.number, $g.act, "at \(.headRefOid[0:12]): \($g.why // "")"] | @tsv' <<<"$1"
+}
+
+mine_run() {
+  local list_json number act why rc created=0 skipped=0 gated=0 failed=0
+  local -a numbers=()
+  log "Listing your open pull requests in $owner/$repo"
+  list_json="$(mine_list)"
+  if mine_gate "$list_json" | grep -q $'\trecheck\t'; then
+    sleep "${SHEPHERD_RECHECK_SECONDS:-5}"
+    list_json="$(mine_list)"
+  fi
+  while IFS=$'\t' read -r number act why; do
+    [[ -n "$number" ]] || continue
+    case "$act" in
+      run) numbers+=("$number") ;;
+      skip | recheck) gated=$((gated + 1)); log "skip #$number $why" ;;
+    esac
+  done < <(mine_gate "$list_json")
+  log "Found $((${#numbers[@]} + gated)) open pull requests of yours; $gated need nothing now"
   if [[ "$(jq -r '.data.search.issueCount // 0' <<<"$list_json")" -gt 100 ]]; then
     log "note: you have more than 100 open pull requests there; this run covers the first 100 GitHub returned"
   fi
@@ -737,7 +1005,7 @@ mine_run() {
       *) failed=$((failed + 1)); log "could not shepherd #$number; see above" ;;
     esac
   done
-  log "Created $created Task(s), skipped $skipped head(s) that already have one, $failed failed"
+  log "Created $created Task(s), skipped $gated pull request(s) that need nothing and $skipped head(s) that already have a Task, $failed failed"
   [[ "$failed" == 0 ]]
 }
 
@@ -847,6 +1115,108 @@ Follow it with:
 EOF
 }
 
+disclosure() {
+  printf '<sub>Prepared by an Orka agent run for the pull request author (Orka Task %s/%s).</sub>' "$namespace" "$task_name"
+}
+
+# After a run whose commit landed on the pull request branch, reply to and then
+# resolve each bot review thread that the run reports as fixed, with your gh
+# login. A thread is resolved only if it was in the run's prompt, is still
+# unresolved, opened by a bot, and its file changed in the run's commit.
+# Threads the run declined or did not mention are left alone.
+resolve_fixed_threads() {
+  local task_json verified task_sha ids block claims pr_json head_now head_repo compare changed
+  local tid id reason why reply body done_count=0
+  task_json="$(kc -n "$namespace" get task "$task_name" -o json)"
+  if [[ "$(jq -r '.status.delivery.outcome // ""' <<<"$task_json")" != VerifiedExact ]]; then
+    log "Not resolving review threads: the run pushed no commit"
+    return 0
+  fi
+  verified="$(jq -r '.status.delivery.verifiedRemoteSHA // ""' <<<"$task_json")"
+  task_sha="$(jq -r '.metadata.labels["orka-run-as-yourself/head-sha"] // ""' <<<"$task_json")"
+  ids="$(jq -c '.metadata.annotations["orka-run-as-yourself/review-threads"] // "[]" | fromjson? // []' <<<"$task_json")"
+  [[ "$verified" =~ ^[0-9a-f]{40}$ && "$task_sha" =~ ^[0-9a-f]{40}$ ]] ||
+    { log "Not resolving review threads: the Task does not record its commits"; return 0; }
+  if [[ "$(jq 'length' <<<"$ids")" == 0 ]]; then
+    log "No bot review threads were in this run's prompt; nothing to resolve"
+    return 0
+  fi
+  block="$(printf '%s\n' "$summary" | awk '
+    /^[[:space:]]*```shepherd-threads[[:space:]]*$/ { inside = 1; text = ""; next }
+    inside && /^[[:space:]]*```[[:space:]]*$/ { inside = 0; last = text; next }
+    inside { text = text $0 "\n" }
+    END { printf "%s", last }')"
+  # shellcheck disable=SC2016 # a jq program, not shell expansions
+  if ! claims="$(jq -c --argjson ids "$ids" '
+      [.fixed[]? | select(type == "object" and (.thread | type == "string") and (.thread | test("^T[0-9]{1,2}$")))
+        | (.thread[1:] | tonumber) as $n | select($n >= 1 and $n <= ($ids | length))
+        | {thread: .thread, id: $ids[$n - 1],
+           reason: ((.reason // "") | tostring | gsub("[\\p{Cc}\\p{Zl}\\p{Zp}]+"; " ") | gsub("[@#<>\\[\\]!`|\\\\]"; "") | .[0:300])}]
+      | unique_by(.id)' <<<"$block" 2>/dev/null)" || [[ -z "$block" ]]; then
+    log "Not resolving review threads: the run's shepherd-threads block is missing or not valid JSON"
+    return 0
+  fi
+  if [[ -z "$claims" || "$claims" == "[]" ]]; then
+    log "The run reports no fixed review threads; nothing to resolve"
+    return 0
+  fi
+
+  # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
+  pr_json="$(gh_graphql 'query($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+      headRefOid headRepository { nameWithOwner }
+      reviewThreads(first: 100) { nodes { id isResolved path comments(first: 1) { nodes { author { __typename login } } } } } } } }' \
+    "$(jq -n --arg owner "$owner" --arg repo "$repo" --argjson number "$number" '{owner: $owner, repo: $repo, number: $number}')")"
+  head_now="$(jq -r '.data.repository.pullRequest.headRefOid // ""' <<<"$pr_json")"
+  head_repo="$(jq -r '.data.repository.pullRequest.headRepository.nameWithOwner // ""' <<<"$pr_json")"
+  if [[ "$head_now" != "$verified" ]]; then
+    if ! compare="$(gh_rest GET "repos/$head_repo/compare/$verified...$head_now")" ||
+      [[ "$(jq -r '.status // ""' <<<"$compare")" != ahead ]]; then
+      log "Not resolving review threads: the run's commit ${verified:0:12} is no longer on the pull request branch"
+      return 0
+    fi
+  fi
+  if ! compare="$(gh_rest GET "repos/$head_repo/compare/$task_sha...$verified")"; then
+    log "Not resolving review threads: could not read the run's commit from $head_repo"
+    return 0
+  fi
+  changed="$(jq -c '[.files[]? | .filename, (.previous_filename // empty)] | unique' <<<"$compare")"
+
+  while IFS=$'\t' read -r tid id reason; do
+    why="$(jq -r --arg id "$id" --argjson changed "$changed" '
+      [.data.repository.pullRequest.reviewThreads.nodes[] | select(.id == $id)][0]
+      | if . == null then "it is no longer on the pull request"
+        elif .isResolved then "it is already resolved"
+        elif (.comments.nodes[0].author.__typename // "") != "Bot" then "it was not opened by a bot"
+        elif (.path // "") as $p | ($changed | index([$p])) == null then "the run did not change its file"
+        else "" end' <<<"$pr_json")"
+    if [[ -n "$why" ]]; then
+      log "Leaving $tid open: $why"
+      continue
+    fi
+    body="Fixed in ${verified:0:12}${reason:+: \`$reason\`}
+
+$(disclosure)"
+    # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
+    if ! gh_graphql_try 'mutation($id: ID!, $body: String!) {
+        addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }' \
+      "$(jq -n --arg id "$id" --arg body "$body" '{id: $id, body: $body}')"; then
+      [[ ! "$gh_error" =~ $restriction_re ]] || restricted_help "$owner" gh
+      log "Leaving $tid open: the reply failed: $gh_error"
+      continue
+    fi
+    # shellcheck disable=SC2016 # GraphQL variables, not shell expansions
+    if ! gh_graphql_try 'mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }' \
+      "$(jq -n --arg id "$id" '{id: $id}')"; then
+      log "Replied on $tid but could not resolve it: $gh_error"
+      continue
+    fi
+    done_count=$((done_count + 1))
+    log "Replied on and resolved $tid"
+  done < <(jq -r '.[] | [.thread, .id, .reason] | @tsv' <<<"$claims")
+  log "Resolved $done_count review thread(s)"
+}
+
 task_name=""
 task_phase=""
 summary=""
@@ -917,7 +1287,17 @@ if [[ "$post_comment" == 1 ]]; then
     exit 1
   fi
   log "Posting the summary to $owner/$repo#$number as one comment"
-  printf '%s\n\n<sub>Orka Task %s/%s</sub>\n' "$summary" "$namespace" "$task_name" |
+  printf '%s\n\n%s\n' "$(printf '%s\n' "$summary" | awk '
+      /^[[:space:]]*```shepherd-threads[[:space:]]*$/ { skip = 1; next }
+      skip && /^[[:space:]]*```[[:space:]]*$/ { skip = 0; next }
+      !skip')" "$(disclosure)" |
     gh pr comment "$number" -R "$owner/$repo" --body-file - >/dev/null
+fi
+if [[ "$resolve_threads" == 1 ]]; then
+  if [[ "$task_phase" == Succeeded ]]; then
+    resolve_fixed_threads
+  else
+    log "Not resolving review threads: the Task ended $task_phase"
+  fi
 fi
 [[ "$task_phase" == Succeeded ]]
