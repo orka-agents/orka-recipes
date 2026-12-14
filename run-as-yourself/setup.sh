@@ -143,7 +143,8 @@ if [[ -n "$model_endpoint" ]]; then
   endpoint_scheme="${BASH_REMATCH[1]}"
   endpoint_host="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$endpoint_scheme" == http && -n "$model_key_secret" ]] &&
-    ! [[ "$endpoint_host" == localhost || "$endpoint_host" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    ! [[ "$endpoint_host" == localhost ||
+      "$endpoint_host" =~ ^127\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$ ]]; then
     die "--model-key-secret sends a key to the endpoint, so --model-endpoint must use https:// (plain http:// is allowed only for loopback addresses)"
   fi
 fi

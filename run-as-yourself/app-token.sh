@@ -205,12 +205,12 @@ store_tokens() {
   local access="$1" refresh="$2" access_ttl="$3" refresh_ttl="$4" now role
   now="$(date +%s)"
   if [[ -n "$refresh" ]]; then
-    put_secret "$refresh_secret" "$(jq -n --arg r "$refresh" --arg x "$((now + refresh_ttl))" \
-      '{refresh_token: $r, refresh_expires_at: $x, access_expires_at: "0"}')" create
+    put_secret "$refresh_secret" "$(R="$refresh" jq -n --arg x "$((now + refresh_ttl))" \
+      '{refresh_token: env.R, refresh_expires_at: $x, access_expires_at: "0"}')" create
   fi
-  put_secret "$token_secret" "$(jq -n --arg t "$access" '{token: $t}')" create
+  put_secret "$token_secret" "$(T="$access" jq -n '{token: env.T}')" create
   for role in "${roles[@]}"; do
-    put_secret "$token_secret-$role" "$(jq -n --arg t "$access" '{token: $t}')" may
+    put_secret "$token_secret-$role" "$(T="$access" jq -n '{token: env.T}')" may
   done
   if [[ -n "$refresh" ]]; then
     put_secret "$refresh_secret" "$(jq -n --arg e "$((now + access_ttl))" '{access_expires_at: $e}')" must
