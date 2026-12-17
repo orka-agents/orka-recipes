@@ -321,6 +321,34 @@ terminal or CronJob log. They never start a Task on their own.
 
 Run `bash tests/approvals.sh` to check these cases offline.
 
+### Review your own changes
+
+Add `--self-review` to check the pull request against the repository's review
+guidance in the same Task. Start with a read-only pass to see the plan.
+
+```bash
+./shepherd.sh --self-review --shadow --wait https://github.com/<owner>/<repo>/pull/<number>
+```
+
+Without `--shadow`, the agent may also fix a finding. It reads the applicable
+review instructions in the checkout, traces the changed code and its callers,
+and looks for a concrete failure introduced by the change. The Task asks
+for only local, low-risk fixes it can verify. When guidance or evidence is
+missing, or a fix would touch security, a public API or multiple files, it
+leaves the decision to you. Check the **Self-review** line in the summary for
+the guidance, evidence and verification. These are instructions to the agent.
+Only `--shadow` gives it a read-only checkout.
+
+The script compares the base and head commits with your GitHub sign-in. The
+Task gets file names and up to 50 added or replaced line numbers per file for
+up to 30 files. Patch contents stay out of the prompt. The script skips
+renames, missing or incomplete patches and patches over 65,536 characters.
+If no lines can be verified, the usual CI and bot checks still run.
+
+With `--mine`, including on a schedule, this adds a check only to runs the
+shepherd would already make. To review a clean head, pass its pull request URL.
+The option does not apply to an existing Task or the labelled monitor.
+
 ### Resolving review threads
 
 The prompt numbers each unresolved bot review thread (T1, T2, ...), and the
