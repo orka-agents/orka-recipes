@@ -57,6 +57,9 @@ The first form creates or updates the pr-shepherd Agent and creates one agent
 Task for the pull request. The Task starts from the pull request's head commit
 and, if the agent changes anything, Orka's publisher pushes one commit to the
 head branch with the token in github-as-me. The agent never sees the token.
+One-off and --mine runs list approved pull requests instead of creating a
+write Task, even with --force. They flag reviews awaiting you and inactivity
+of at least three days.
 
 The second form does the same for each of your own open, non-draft pull
 requests in the repository. It skips, with one line each, heads that already
@@ -316,7 +319,9 @@ github_query() {
   repository(owner: $owner, name: $repo) {
     nameWithOwner isPrivate
     pullRequest(number: $number) {
-      number title url state isDraft
+      number title url state isDraft updatedAt reviewDecision
+      latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
+      comments(last: 30) { nodes { author { login } createdAt } }
       author { login }
       baseRefName baseRefOid headRefName headRefOid
       isCrossRepository maintainerCanModify mergeable mergeStateStatus
@@ -329,8 +334,9 @@ github_query() {
           annotations(first: 10) { nodes { path annotationLevel message location { start { line } end { line } } } } }
         ... on StatusContext { context state targetUrl description } } } } } } }
       reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
+        lastReply: comments(last: 1) { nodes { author { __typename login } } }
         comments(first: 10) { nodes { author { __typename login } body } } } }
-      reviews(last: 30) { nodes { author { __typename login } state body } }
+      reviews(last: 30) { nodes { author { __typename login } state body submittedAt } }
     }
   }
 }'
@@ -677,9 +683,61 @@ git push               # one merge commit on top; no force push"
     '{backup: $backup, headRepo: $headRepo, files: $files, commands: $commands}'
 }
 
+review_defs='
+def approval:
+  if ((has("reviewDecision") | not) or (.reviewDecision | IN(null, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED") | not)
+    or .latestOpinionatedReviews.pageInfo.hasNextPage != false
+    or (.latestOpinionatedReviews.nodes | type) != "array"
+    or any(.latestOpinionatedReviews.nodes[]?; (.state | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED") | not)))
+  then "incomplete approval information"
+  elif .reviewDecision == "APPROVED" or any(.latestOpinionatedReviews.nodes[]; .state == "APPROVED")
+  then "current approval"
+  else "" end;
+def awaiting_reply:
+  .author.login as $author
+  | ([.comments.nodes[]? | select(.author.login == $author) | .createdAt] | max // "") as $reply
+  | [(.reviewThreads.nodes[]? | select(.isResolved == false and (.isOutdated | not))
+       | .lastReply.nodes[0]),
+     ((.reviews.nodes // []) | map(select(.state != "PENDING")) | group_by(.author.login)[] | max_by(.submittedAt)
+       | select((.state == "CHANGES_REQUESTED" or
+       (.state == "COMMENTED" and ((.body // "") | test("\\S")))) and .submittedAt > $reply))]
+  | map(select(.author.__typename == "User" and .author.login != $author) | .author.login)
+  | unique;
+def report:
+  (awaiting_reply) as $people
+  | (try (.updatedAt | fromdateiso8601) catch null) as $updated
+  | [(if ($people | length) > 0 then "awaiting your reply: \($people | join(", "))" else empty end),
+     (if approval == "current approval" and .isDraft == false and .mergeable == "MERGEABLE"
+         and .mergeStateStatus == "CLEAN" and (.reviewDecision == null or .reviewDecision == "APPROVED")
+         and all(.latestOpinionatedReviews.nodes[]?; .state != "CHANGES_REQUESTED")
+         and ((.commits.nodes[0].commit.statusCheckRollup.state // "SUCCESS") == "SUCCESS")
+       then "approved and ready to merge" else empty end),
+     (if $updated != null and now - $updated >= 3 * 86400
+       then "inactive for \(((now - $updated) / 86400) | floor) days" else empty end)]
+  | join("; ");
+'
+
+check_approval() {
+  local current reason
+  current="$(gh_graphql 'query($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        state headRefOid headRefName headRepository { nameWithOwner } reviewDecision
+        latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
+      }
+    }
+  }' "$(jq -n --arg owner "$owner" --arg repo "$repo" --argjson number "$number" \
+    '{owner: $owner, repo: $repo, number: $number}')")" || die "could not recheck approvals for #$number"
+  reason="$(jq -er --arg sha "$1" --arg branch "$2" --arg repo "$3" "$review_defs"'
+    .data.repository.pullRequest
+    | if .state != "OPEN" or .headRefOid != $sha or .headRefName != $branch or .headRepository.nameWithOwner != $repo
+      then "pull request changed before submission" else approval end' <<<"$current")" || die "could not check #$number"
+  [[ -z "$reason" ]] || { log "skip #$number: $reason"; return 1; }
+}
+
 create_task() {
   local pr_json name existing same="" viewer author head_repo head_url sha branch private repo_label pr_url
-  local author_name="" author_email="" message read=false conflict=null
+  local author_name="" author_email="" message read=false conflict=null attention reason
   log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
   jq -e '.data.repository.pullRequest != null' >/dev/null <<<"$pr_json" ||
@@ -692,6 +750,19 @@ create_task() {
     die "pull request $owner/$repo#$number was opened by $author, not $viewer; pass --any-author to shepherd it anyway"
   fi
   head_repo="$(jq -r '.data.repository.pullRequest.headRepository.nameWithOwner // ""' <<<"$pr_json")"
+  created_task=0
+  task_name=""
+  if [[ -z "$mine_repo" ]]; then
+    attention="$(jq -er "$review_defs"'.data.repository.pullRequest | report' <<<"$pr_json")"
+    [[ -z "$attention" ]] || log "#$number: $attention"
+  fi
+  if [[ "$shadow" == 0 ]]; then
+    reason="$(jq -er "$review_defs"'.data.repository.pullRequest | approval' <<<"$pr_json")"
+    if [[ -n "$reason" ]]; then
+      log "skip #$number: $reason"
+      return 0
+    fi
+  fi
   [[ -n "$head_repo" ]] || die "the pull request's head repository no longer exists"
   head_url="https://github.com/$head_repo.git"
   sha="$(jq -r '.data.repository.pullRequest.headRefOid' <<<"$pr_json")"
@@ -757,6 +828,9 @@ create_task() {
     >/dev/null <<<"$pr_json"; then
     log "#$number conflicts with its base"
     conflict="$(prepare_conflict "$pr_json" "$head_repo" "$branch" "$sha" "$viewer")"
+  fi
+  if [[ "$shadow" == 0 && "$dry_run" == 0 ]]; then
+    check_approval "$sha" "$branch" "$head_repo" || return 0
   fi
   task_name="$name"
   created_task=1
@@ -954,7 +1028,8 @@ def gate:
   | ([.reviewThreads.nodes[]? | select((.isResolved | not) and (.comments.nodes[0] | isbot))] | length) as $nthreads
   | (.mergeable == "CONFLICTING" or .mergeStateStatus == "DIRTY") as $conflict
   | ($nfail > 0 or (($r.state // "") | IN("FAILURE", "ERROR"))) as $failing
-  | if $failing then {act: "run"}
+  | if ($shadow | not) and approval != "" then {act: "skip", why: approval}
+    elif $failing then {act: "run"}
     elif $nthreads > 0 then {act: "run"}
     elif $conflict then {act: "run"}
     elif .mergeable == "UNKNOWN" then {act: "recheck", why: "GitHub has not worked out yet whether it conflicts; the next run checks again"}
@@ -971,10 +1046,15 @@ mine_list() {
     viewer { login }
     search(query: $q, type: ISSUE, first: 100) { issueCount nodes { ... on PullRequest {
       number isDraft author { login } repository { nameWithOwner }
-      headRefOid mergeable mergeStateStatus
+      headRefOid mergeable mergeStateStatus updatedAt reviewDecision
+      latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
+      comments(last: 30) { nodes { author { login } createdAt } }
+      reviews(last: 30) { nodes { author { __typename login } state body submittedAt } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
         __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } }
-      reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { __typename login } } } } }
+      reviewThreads(first: 100) { nodes { isResolved isOutdated
+        lastReply: comments(last: 1) { nodes { author { __typename login } } }
+        comments(first: 1) { nodes { author { __typename login } } } } }
     } } } }' \
     "$(jq -n --arg q "repo:$owner/$repo is:pr is:open draft:false author:@me" '{q: $q}')"
 }
@@ -983,30 +1063,34 @@ mine_list() {
 # then the reason. The gate costs one GitHub query and no model tokens.
 mine_gate() {
   jq -r --arg repo "$owner/$repo" --argjson bots "$(bots_json)" \
-    --argjson citext false --argjson shadow false --argjson conflict null "$prompt_defs $gate_defs"'
+    --argjson citext false --argjson shadow "$([[ "$shadow" == 1 ]] && echo true || echo false)" \
+    --argjson conflict null "$prompt_defs $review_defs $gate_defs"'
     .data.viewer.login as $me | .data.search.nodes[]
     | select(.number != null and (.isDraft | not) and .author.login == $me
         and (.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
-    | gate as $g | [.number, $g.act, "at \(.headRefOid[0:12]): \($g.why // "")"] | @tsv' <<<"$1"
+    | gate as $g | [.number, $g.act, "at \(.headRefOid[0:12]): \($g.why // "")", report] | @tsv' <<<"$1"
 }
 
 mine_run() {
-  local list_json number act why rc created=0 skipped=0 gated=0 failed=0
+  local list_json rows number act why attention rc created=0 skipped=0 gated=0 failed=0
   local -a numbers=()
   log "Listing your open pull requests in $owner/$repo"
   list_json="$(mine_list)"
-  if mine_gate "$list_json" | grep -q $'\trecheck\t'; then
+  rows="$(mine_gate "$list_json")"
+  if grep -q $'\trecheck\t' <<<"$rows"; then
     sleep "${SHEPHERD_RECHECK_SECONDS:-5}"
     list_json="$(mine_list)"
+    rows="$(mine_gate "$list_json")"
   fi
-  while IFS=$'\t' read -r number act why; do
+  while IFS=$'\t' read -r number act why attention; do
     [[ -n "$number" ]] || continue
+    [[ -z "$attention" ]] || log "#$number: $attention"
     case "$act" in
       run) numbers+=("$number") ;;
       skip | recheck) gated=$((gated + 1)); log "skip #$number $why" ;;
     esac
-  done < <(mine_gate "$list_json")
-  log "Found $((${#numbers[@]} + gated)) open pull requests of yours; $gated need nothing now"
+  done <<<"$rows"
+  log "Found $((${#numbers[@]} + gated)) open pull requests of yours; $gated skipped before Task lookup"
   if [[ "$(jq -r '.data.search.issueCount // 0' <<<"$list_json")" -gt 100 ]]; then
     log "note: you have more than 100 open pull requests there; this run covers the first 100 GitHub returned"
   fi
@@ -1026,7 +1110,7 @@ mine_run() {
       *) failed=$((failed + 1)); log "could not shepherd #$number; see above" ;;
     esac
   done
-  log "Created $created Task(s), skipped $gated pull request(s) that need nothing and $skipped head(s) that already have a Task, $failed failed"
+  log "Created $created Task(s), skipped $gated at listing and $skipped before creation, $failed failed"
   [[ "$failed" == 0 ]]
 }
 
@@ -1282,7 +1366,7 @@ else
     exit 0
   fi
   create_task
-  [[ "$dry_run" == 1 ]] && exit 0
+  [[ "$dry_run" == 1 || -z "$task_name" ]] && exit 0
   if [[ "$wait_task" != 1 ]]; then
     cat >&2 <<EOF
 

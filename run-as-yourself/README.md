@@ -291,6 +291,36 @@ Without `--wait`, follow a run with `kubectl -n orka-system get task <name> -w`
 or `./shepherd.sh --wait --task <name>`. `--dry-run` prints the objects instead
 of creating them.
 
+### Pull requests that need you
+
+One-off runs and `--mine` list pull requests that have a current approval.
+They skip the write Task and conflict backup even with `--force`, failed CI
+or a bot asking for changes. A read-only `--shadow` run can still review them.
+
+```text
+==> #42: approved and ready to merge
+==> #44: awaiting your reply: lee, sam
+==> #46: inactive for 4 days
+```
+
+A single approval counts, even if GitHub still requires more reviews. The
+script checks GitHub's review decision and each reviewer's latest opinion.
+It skips a write when it cannot check all reviewers in the first 100. It
+checks again just before submitting a write Task. An approval that arrives
+after submission cannot stop the publisher. The separate labelled
+`RepositoryMonitor` runs in Orka and does its own checks.
+
+The script says an approved pull request is ready when GitHub reports a
+clean, mergeable branch with no outstanding review requirement or failed or
+pending checks. It flags three full days without an update. For replies it
+lists people who spoke last on open, current threads, plus each person’s latest review with
+comments or change requests since the author's last pull request comment.
+That last check is an estimate using the last 30 reviews and comments. The
+thread check covers the first 100 threads. These reminders stay in your
+terminal or CronJob log. They never start a Task on their own.
+
+Run `bash tests/approvals.sh` to check these cases offline.
+
 ### Resolving review threads
 
 The prompt numbers each unresolved bot review thread (T1, T2, ...), and the
