@@ -26,9 +26,10 @@ kind create cluster          # skip this if you already have a cluster
 ./shepherd.sh --wait --resolve-threads https://github.com/<owner>/<repo>/pull/<number>
 ```
 
-`--resolve-threads` is optional: after the run's commit lands, it replies to and
-resolves, with your `gh` login, the bot review threads the run fixed. Leave it
-out to resolve threads yourself.
+`--resolve-threads` is optional. After the commit lands, it replies to the bot
+threads the run fixed. Repeat it with `--wait --task <name>` after the bot
+accepts or a day passes to resolve them. Add `--reply-declines` to explain
+declined suggestions. Both use your `gh` login.
 
 To keep all your open pull requests in a repository shepherded, every 30
 minutes, with runs only for heads that need one:
@@ -250,7 +251,7 @@ OpenAI Responses.
    shape) that starts from the head commit and may publish only to the head
    branch, at that same commit;
 6. with `--wait`, waits for it and prints the agent's summary;
-7. with `--resolve-threads`, replies to and resolves the threads the run fixed
+7. with `--resolve-threads` or `--reply-declines`, follows up on bot suggestions
    (see [Resolving review threads](#resolving-review-threads)).
 
 It refuses pull requests you didn't open unless you pass `--any-author`, and
@@ -272,10 +273,10 @@ Pushed 4567def... to fix-parser
 **Branch:** up to date.
 **Needs the author:** nothing.
 ```shepherd-threads
-{"fixed": [{"thread": "T1", "reason": "check the index before reading the next token"}]}
+{"fixed": [{"thread": "T1", "reason": "check the index before reading the next token"}], "declined": [{"thread": "T2", "reason": "out of scope"}]}
 ```
-==> Replied on and resolved T1
-==> Resolved 1 review thread(s)
+==> Replied to T1
+==> Resolved 0 review thread(s)
 ````
 
 `NoChange` instead of `VerifiedExact` means the agent changed nothing, for
@@ -377,28 +378,48 @@ and to your model provider. It may also appear in the summary you post with
 
 ### Resolving review threads
 
-The prompt numbers each unresolved bot review thread (T1, T2, ...), and the
-agent ends its reply with a `shepherd-threads` block that lists the threads it
-fixed and checked in this run. With `--resolve-threads` (it needs `--wait`, and
-works with `--wait --task <name>` too), once the Task has succeeded,
-`shepherd.sh` uses your local `gh` login, the way `--comment` does, and for
-each listed thread:
+The prompt numbers unresolved bot threads (T1, T2, ...) and bot review bodies
+on this head (R1, R2, ...). That lets the agent address a suggestion even when
+the bot put it only in the review body. It sees up to ten nonempty comments or
+requests for changes from the last 30 reviews. It skips short all-clear
+messages such as “No actionable comments.” `--bot` limits both lists.
 
-1. checks that the run's commit landed: the Task's delivery is `VerifiedExact`
-   and that commit is still on the pull request branch;
-2. checks that the thread was in the run's prompt, is still unresolved, was
-   opened by a bot, and that its file changed in the run's commit;
-3. replies on the thread with "Fixed in <sha>:" and the agent's one-line
-   reason in a code span, and a line saying an Orka agent run prepared it for
-   you;
-4. then resolves it. If the reply fails, the thread stays open.
+After a successful run, two optional flags use your local `gh` login and the
+`shepherd-threads` block in the summary. Both need `--wait`.
 
-Threads the run declined, didn't mention, or that fail a check stay open, and
-the script prints one line for each saying why. The agent never sees a token:
-the replies and resolutions come from your own machine. The reason is model
-output, so `shepherd.sh` keeps it to one line of 300 characters, removes the
-characters that make mentions, issue references, images and HTML, and posts it
-inside a code span, so it can't carry links or formatting.
+- `--resolve-threads` replies to a thread the run fixed and checked only if the
+  delivery was `VerifiedExact`, the commit is still the head and the
+  commit changed the thread's file.
+- `--reply-declines` replies with the reason for declining a suggestion. For
+  a review body there's no thread, so it posts a pull request comment linking
+  to the review. It skips edited reviews and needs the head to match the run's
+  commit, or the original head for a `NoChange` run.
+
+The script checks that each item was in the prompt, came from a bot and is
+still open. Each reply credits the Orka Task. Reasons are model output, so it
+keeps each to one line of 300 characters, removes characters used for mentions,
+issue references and markup, and puts the text in a code span.
+
+The first reply leaves the thread open. Check again later without running the
+agent again. Include `--reply-declines` only if you want to follow up on
+declines too.
+
+```bash
+./shepherd.sh --wait --task <name> --resolve-threads --reply-declines
+```
+
+The script looks for your exact reply from that Task and skips duplicates.
+With `--resolve-threads` it resolves only if the opening bot's latest response
+ends the thread with a standalone “accepted”, “resolved”, “fixed”, “LGTM” or
+“looks good to me”, or your reply has stood unanswered for 24 hours. It skips
+threads with more than 30 comments and review-body replies on pull requests
+with more than 100 conversation comments, where it can't check the full history.
+Threads involving another person stay open for you to handle. An edited
+opening comment or a Task created before the script saved comment identities
+also leaves the thread open.
+
+Run [the offline checks](tests/dialogue.sh) with `./tests/dialogue.sh` from
+this directory. They use stand-ins for GitHub and the cluster.
 
 As the pull request's author you can resolve threads on your own pull request,
 in an upstream organization's repository too. A bot GitHub App on a fork pull
@@ -458,19 +479,20 @@ still wait for a maintainer's approval.
 and creates one one-off Task (step 2) for each head commit that needs one and
 has no Task yet, running or finished.
 
-A head needs a run when a check failed, a bot review thread is unresolved, or
+A head needs a run when a check failed, a bot review thread is unresolved,
+a bot left a nonempty comment or change request in a review on that head, or
 the branch conflicts with its base. `--mine` reads all of that for every pull
 request in the same GitHub query that lists them, before any Task exists, and
 skips the others without spending model tokens, with one line each:
 
 ```text
-==> skip #42 at 0123abc0123a: checks 12 passed or skipped, 2 still running, none failed; no unresolved bot review threads; no conflict with the base
+==> skip #42 at 0123abc0123a: checks 12 passed or skipped, 2 still running, none failed; no unresolved bot threads or bot feedback on this head; no conflict with the base
 ```
 
 Checks that are still running don't hold a head back while none has failed; a
 later run picks the head up if one fails. A branch that is only behind its base
 doesn't count, because a run can't update it. Threads from people don't count
-either, because the agent works only on bot threads. When GitHub hasn't yet
+either, because the agent works only on bot feedback. When GitHub hasn't yet
 worked out whether a branch conflicts, `--mine` asks once more a few seconds
 later, and otherwise leaves the head for the next run. A head is shepherded once: when you push a new
 commit, the next run picks it up, and a commit the shepherd pushed itself is
@@ -517,7 +539,8 @@ anything? Add `--shadow`:
 A shadow Task reviews the head commit and plans the changes it would make, in a
 read-only checkout, with the `pr-shepherd-shadow` Agent and
 [`playbook-shadow.md`](playbook-shadow.md). It carries no write credential: no
-commit, push, comment, review or label is made, and `--comment` is refused. The
+commit, push, comment, review or label is made. The script refuses `--comment`,
+`--resolve-threads` and `--reply-declines`, including with `--wait --task`. The
 plan is in the Task's result (`./shepherd.sh --wait --task <name>`, or the Orka
 dashboard). Shadow and normal Tasks are tracked separately, so switching to
 normal runs later still shepherds each head once. `--suspend` creates the
@@ -614,8 +637,10 @@ Commit statuses read for the monitor), and store it with
   links the commit to your account. `--commit-as 'Name <email>'` picks another
   identity, and `--commit-as orka` keeps Orka's `Orka Publisher`.
 - The summary comment, when you pass `--comment`.
-- With `--resolve-threads`, a reply on each review thread the run fixed, and
-  the thread marked resolved.
+- With `--resolve-threads`, replies on fixed threads and, on a later pass,
+  resolutions after bot acceptance or a day of silence.
+- With `--reply-declines`, replies on declined suggestions, including linked
+  pull request comments for reviews without threads.
 - A `backup/<branch>-<short sha>` branch in your own head repository when the
   pull request conflicts with its base.
 - With `--mine`, the same pushes for each of your pull requests.
@@ -968,7 +993,7 @@ App installation tokens per publisher operation.
 | `setup.sh` shows no sign-in code | `kubectl -n vekil-system logs deploy/vekil --follow`. An expired code: `kubectl -n vekil-system rollout restart deploy/vekil`. |
 | The GitHub sign-in code expired or was denied | Run `./setup.sh --only-token` again for a new code. |
 | "organization has enabled OAuth App access restrictions", or SAML, or clones and pushes fail in an organization's repository after an OAuth sign-in | The organization restricts OAuth apps or requires single sign-on. See [Organizations that restrict OAuth apps](#organizations-that-restrict-oauth-apps). |
-| `--resolve-threads` leaves a thread open | Its line says why: the run didn't list it as fixed, didn't change its file, its commit isn't on the branch any more, or it was resolved already. |
+| `--resolve-threads` leaves a thread open | After a reply, repeat with `--wait --task <name>` after bot acceptance or a day of silence. Check the script's output for skipped threads. |
 | "could not make the backup branch" | Your sign-in can't create branches in the head repository. The run goes ahead without a backup; make one yourself before you merge. |
 | Clones and pushes fail after working before | The OAuth token was revoked or pushed out by newer ones (10 per user, app and scope); sign in again with `./setup.sh --only-token`. |
 | `model-relay` Pod not Ready, or models answer 401 or 502 | `kubectl -n orka-system logs deploy/model-relay`. Check that the endpoint is reachable from the cluster and that the key Secret named with `--model-key-secret` holds the right key. |
