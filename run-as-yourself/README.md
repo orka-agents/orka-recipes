@@ -896,6 +896,29 @@ sign in again.
    Uninstall it under Installed GitHub Apps, or delete it under Developer
    settings.
 
+## Automated commits
+
+Add `--automation-trailer` to a pull request run or `--mine`, including
+on a schedule, to mark the commit with `Orka-Shepherd: automated`. It can
+sit alongside `--signoff`. The marker is optional and independent of the
+repeat check.
+
+The shepherd leaves its own head commits alone, even with `--force`. If you
+push a new commit and a check still fails, the script looks at earlier Tasks
+for this pull request in the same namespace. When one published a verified
+commit with that check failing, the script skips the whole write Task and
+leaves the next fix to you. A read-only `--shadow` run is still available.
+
+A repeat means the same status context, or the same check name and app
+with matching workflow IDs when both are available. A new job number
+doesn't make it a new failure. A different failure in the same check can
+also trigger this safeguard. The history across pushes lasts as long as
+the Tasks do. If GitHub reports a failure but returns more than 100 checks
+or no identifiable failure, the script skips the write. Dry runs don't
+query the cluster.
+
+Run `bash tests/automation.sh` to exercise these checks offline.
+
 ## Signed and signed-off commits
 
 - **DCO.** `--signoff` adds `Signed-off-by: <your name> <your email>` to the
@@ -968,8 +991,9 @@ for that.
   annotation locations and excludes annotation messages and logs. See
   [CI evidence](#ci-evidence) before using `--ci-text` to share them.
 - **One run per head.** `--mine` shepherds each head commit once. A run that
-  ended without fixing everything isn't retried until the head changes; use
-  `shepherd.sh --force <pull-request-url>` for another go.
+  ended without fixing everything waits for the head to change. A one-off
+  `--force` can retry a run subject to the [approval](#pull-requests-that-need-you)
+  and [repeat](#automated-commits) checks.
 - **The monitor works by label.** It has no "authored by me" filter, so you need
   the rights to label, and anyone else who can label can opt a pull request in
   under your name. `--mine` has neither problem.

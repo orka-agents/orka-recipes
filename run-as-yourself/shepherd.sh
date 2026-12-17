@@ -24,6 +24,7 @@ suspend=0
 token_secret="github-as-me"
 commit_as=""
 signoff=0
+automation_trailer=0
 signing_key_secret=""
 read_with_token="auto"
 wait_task=0
@@ -98,6 +99,8 @@ Options:
                             commit identity (default: your GitHub name and
                             no-reply address; "orka" keeps Orka's own)
   --signoff                 add a DCO Signed-off-by line for that identity
+  --automation-trailer      mark commits with Orka-Shepherd: automated
+                            (one pull request or --mine)
   --signing-key-secret NAME Secret whose key signingKey holds an SSH signing key
   --read-with-token MODE    auto (default: only for private repositories),
                             always or never
@@ -155,6 +158,7 @@ while [[ $# -gt 0 ]]; do
     --token-secret) token_secret="${2:?--token-secret needs a name}"; shift 2 ;;
     --commit-as) commit_as="${2:?--commit-as needs a value}"; shift 2 ;;
     --signoff) signoff=1; shift ;;
+    --automation-trailer) automation_trailer=1; shift ;;
     --signing-key-secret) signing_key_secret="${2:?--signing-key-secret needs a name}"; shift 2 ;;
     --read-with-token) read_with_token="${2:?--read-with-token needs a value}"; shift 2 ;;
     --bot) bots+=("${2:?--bot needs a login}"); shift 2 ;;
@@ -193,6 +197,10 @@ elif [[ -n "$mine_repo" ]]; then
   [[ "$force" == 0 ]] || die "--mine runs each head once; use --force with a pull request URL instead"
 else
   [[ -n "$target" ]] || { usage >&2; exit 2; }
+fi
+if [[ "$automation_trailer" == 1 ]]; then
+  [[ -z "$wait_only_task" && "$shadow" == 0 && ( -z "$schedule" || -n "$mine_repo" ) ]] ||
+    die "--automation-trailer needs a new write Task for a pull request URL or --mine"
 fi
 if [[ "$self_review" == 1 ]]; then
   [[ -z "$wait_only_task" ]] || die "--self-review cannot change an existing Task"
@@ -346,7 +354,7 @@ github_query() {
         __typename
         ... on CheckRun { name status conclusion checkSuite { app { slug } workflowRun { workflow { id } } } }
         ... on StatusContext { context state } } } } } } }
-      commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
+      commits(last: 1) { nodes { commit { oid message statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes {
         __typename
         ... on CheckRun { name status conclusion detailsUrl
           checkSuite { app { slug } workflowRun { workflow { id } } }
@@ -470,6 +478,10 @@ gh_rest() {
 ci_defs="$(cat <<'JQ'
 def failed: (.conclusion // .state // "") as $s
   | ["FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","ERROR"] | index([$s]) != null;
+def failures:
+  [.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]? | select(failed)
+    | [.__typename, (.name // .context), .checkSuite.app.slug, .checkSuite.workflowRun.workflow.id]]
+  | unique;
 def action_job($repo):
   (select(.__typename == "CheckRun" and .checkSuite.app.slug == "github-actions")
    | (.detailsUrl // "")
@@ -627,6 +639,7 @@ task_jq='{
       + (if $shadow then {"orka-run-as-yourself/mode": "shadow"} else {} end)),
     annotations: ({"orka-run-as-yourself/pull-request": $url}
       + (if $shadow then {} else {
+          "orka-run-as-yourself/failures": (.data.repository.pullRequest | failures | tojson),
           "orka-run-as-yourself/bot-threads": (thread_targets | tojson),
           "orka-run-as-yourself/bot-reviews": (.data.repository.pullRequest | bot_reviews | map({id, updatedAt}) | tojson)
         } end)
@@ -864,7 +877,7 @@ self_review_scope() {
 
 create_task() {
   local pr_json name existing same="" viewer author head_repo head_url sha branch private repo_label pr_url
-  local author_name="" author_email="" message read=false conflict=null attention reason review=null
+  local author_name="" author_email="" message read=false conflict=null attention reason review=null failures
   log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
   jq -e '.data.repository.pullRequest != null' >/dev/null <<<"$pr_json" ||
@@ -884,7 +897,14 @@ create_task() {
     [[ -z "$attention" ]] || log "#$number: $attention"
   fi
   if [[ "$shadow" == 0 ]]; then
-    reason="$(jq -er "$review_defs"'.data.repository.pullRequest | approval' <<<"$pr_json")"
+    reason="$(jq -er "$review_defs $ci_defs"'
+      .data.repository.pullRequest
+      | .commits.nodes[0].commit.statusCheckRollup as $rollup
+      | if approval != "" then approval
+        elif ($rollup.state | IN("FAILURE", "ERROR")) and
+             ($rollup.contexts.pageInfo.hasNextPage or (failures | length) == 0)
+        then "cannot check for repeats with incomplete CI results"
+        else "" end' <<<"$pr_json")"
     if [[ -n "$reason" ]]; then
       log "skip #$number: $reason"
       return 0
@@ -908,24 +928,37 @@ create_task() {
   esac
 
   if [[ "$shadow" == 0 ]]; then commit_identity "$pr_json"; fi
-  message=$'Address CI and bot review feedback\n\nPrepared by an Orka agent Task.\n'
+  message=$'Address CI and review feedback\n\nPrepared by an Orka agent Task.\n'
+  if [[ "$automation_trailer" == 1 || "$signoff" == 1 ]]; then message+=$'\n'; fi
+  if [[ "$automation_trailer" == 1 ]]; then message+=$'Orka-Shepherd: automated\n'; fi
   if [[ "$signoff" == 1 && "$shadow" == 0 ]]; then
     [[ -n "$author_email" ]] || die "--signoff needs a commit identity; do not combine it with --commit-as orka"
-    message+=$'\nSigned-off-by: '"$author_name <$author_email>"$'\n'
+    message+='Signed-off-by: '"$author_name <$author_email>"$'\n'
   fi
 
   pr_url="https://github.com/$owner/$repo/pull/$number"
   name="$(dns_name "${mode_prefix}-${repo:0:20}-$number-${sha:0:7}-$(short_hash "$(lower "$owner/$repo")#$number@$sha")")"
   repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
+  failures="$(jq -c "$ci_defs"'.data.repository.pullRequest | failures' <<<"$pr_json")"
   if [[ "$dry_run" != 1 ]]; then
     existing="$(kc -n "$namespace" get tasks \
       -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
-      jq -r --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" '[.items[]
-        | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
-        | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)
-        | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
-            or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
-        | "\(.metadata.name) \(.status.phase // "Pending")"] | first // ""')"
+      jq -er --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" --argjson failures "$failures" '
+        def repeated:
+          .status.delivery.outcome == "VerifiedExact" and
+          any((.metadata.annotations["orka-run-as-yourself/failures"] // "[]" | fromjson)[]; . as $past
+            | any($failures[]; .[:3] == $past[:3] and (.[3] == null or $past[3] == null or .[3] == $past[3])));
+        [.items[]
+          | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
+          | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)]
+        | if $mode == "live" and any(.[]; repeated) then "repeat"
+          else [.[] | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
+              or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
+            | "\(.metadata.name) \(.status.phase // "Pending")"] | first // "" end')"
+    if [[ "$existing" == repeat ]]; then
+      log "skip #$number: a previous shepherd commit already ran with this check failing"
+      return 0
+    fi
     if [[ -z "$existing" ]] && same="$(kc -n "$namespace" get task "$name" -o json 2>/dev/null)"; then
       if jq -e --arg sha "$sha" --arg url "$pr_url" '
           (.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase)
@@ -946,6 +979,12 @@ create_task() {
       fi
       name="$(dns_name "${name:0:52}-$(date +%s)")"
     fi
+  fi
+  if [[ "$shadow" == 0 ]] && jq -e '
+    (.data.repository.pullRequest.commits.nodes[0].commit.message // "") | split("\n")
+    | any(. == "Orka-Shepherd: automated" or . == "Prepared by an Orka agent Task.")' >/dev/null <<<"$pr_json"; then
+    log "skip #$number: the shepherd already pushed this head"
+    return 0
   fi
   if [[ "$shadow" == 0 && "${head_repo%%/*}" != "$viewer" ]]; then
     check_push_access "$head_repo"
@@ -1255,6 +1294,7 @@ create_cronjob() {
     --read-with-token "$read_with_token" --timeout "$timeout")
   [[ -z "$commit_as" ]] || run_args+=(--commit-as "$commit_as")
   [[ "$signoff" == 0 ]] || run_args+=(--signoff)
+  [[ "$automation_trailer" == 0 ]] || run_args+=(--automation-trailer)
   [[ -z "$signing_key_secret" ]] || run_args+=(--signing-key-secret "$signing_key_secret")
   [[ "$ci_text" == 0 ]] || run_args+=(--ci-text)
   [[ "$self_review" == 0 ]] || run_args+=(--self-review)
