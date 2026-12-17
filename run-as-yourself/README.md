@@ -238,7 +238,7 @@ OpenAI Responses.
    Agent you made on Codex before moves to Claude Opus 5.5; pass
    `--runtime codex` to keep it on Codex;
 2. reads the pull request with your `gh` login: head and base, failing and
-   running checks (and whether each also fails on the base branch), unresolved
+   running checks, the [base result for each failure](#ci-evidence), unresolved
    review threads and reviews from bots, and whether the branch is behind or
    conflicting;
 3. if the head branch is in a repository you don't own, such as an
@@ -348,6 +348,32 @@ If no lines can be verified, the usual CI and bot checks still run.
 With `--mine`, including on a schedule, this adds a check only to runs the
 shepherd would already make. To review a clean head, pass its pull request URL.
 The option does not apply to an existing Task or the labelled monitor.
+
+### CI evidence
+
+For each failing check, the report shows the result on the base branch,
+including pending checks. It matches a check run by its full name, app and
+workflow, and a commit status by its context. A missing or ambiguous match
+doesn't count as a pass. The report covers the first 100 checks on each side.
+If GitHub has more on the base, the result is unknown.
+
+To include annotation messages and the end of each failing GitHub Actions
+job's log, add `--ci-text`:
+
+```bash
+./shepherd.sh --ci-text --wait https://github.com/<owner>/<repo>/pull/<number>
+```
+
+One-off runs and local `--mine` read the logs with your `gh` login. The
+[download needs Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run).
+The report quotes up to 20 lines and 1,500 characters per job. If a log is
+unavailable, the run continues. The `--mine` CronJob has no local `gh` login,
+so `--ci-text` there adds only annotation messages.
+
+Use this only for CI output you can share. The script masks some common
+credential patterns, but it can miss secrets. The text goes into the Task
+and to your model provider. It may also appear in the summary you post with
+`--comment`.
 
 ### Resolving review threads
 
@@ -913,10 +939,9 @@ for that.
   commands. The labelled monitor's update-branch merge and rebase don't make a
   backup branch.
 - **A snapshot, not live GitHub.** The agent sees the pull request as
-  `shepherd.sh` read it when it created the Task. Check output and logs aren't
-  included; annotations are, with their messages only under `--ci-text`, because
-  CI output can contain secrets that would end up in the Task spec and the model
-  provider's hands.
+  `shepherd.sh` read it when it created the Task. By default that includes
+  annotation locations and excludes annotation messages and logs. See
+  [CI evidence](#ci-evidence) before using `--ci-text` to share them.
 - **One run per head.** `--mine` shepherds each head commit once. A run that
   ended without fixing everything isn't retried until the head changes; use
   `shepherd.sh --force <pull-request-url>` for another go.

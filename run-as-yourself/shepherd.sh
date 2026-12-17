@@ -103,7 +103,9 @@ Options:
   --bot LOGIN               bot whose review threads to address (repeatable).
                             One-off runs default to every bot; the schedule
                             defaults to none
-  --ci-text                 include check annotation messages in the prompt
+  --ci-text                 include check annotation messages and, with your
+                            local gh login, failing Actions job log tails in
+                            the prompt. Only use with CI output safe to share
   --self-review             also review changed lines against repository guidance
                             and fix only verified, local, low-risk issues
                             (one pull request or --mine; plan only with --shadow)
@@ -335,11 +337,14 @@ github_query() {
       baseRefName baseRefOid headRefName headRefOid
       isCrossRepository maintainerCanModify mergeable mergeStateStatus
       headRepository { nameWithOwner url isPrivate }
-      baseRef { target { ... on Commit { statusCheckRollup { contexts(first: 100) { nodes {
-        __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
+      baseRef { target { ... on Commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
+        __typename
+        ... on CheckRun { name status conclusion checkSuite { app { slug } workflowRun { workflow { id } } } }
+        ... on StatusContext { context state } } } } } } }
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
         __typename
         ... on CheckRun { name status conclusion detailsUrl
+          checkSuite { app { slug } workflowRun { workflow { id } } }
           annotations(first: 10) { nodes { path annotationLevel message location { start { line } end { line } } } } }
         ... on StatusContext { context state targetUrl description } } } } } } }
       reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
@@ -350,7 +355,7 @@ github_query() {
   }
 }'
   gh_graphql "$query" "$(jq -n --arg owner "$owner" --arg repo "$repo" --argjson number "$number" \
-    '{owner: $owner, repo: $repo, number: $number}')"
+    '{owner: $owner, repo: $repo, number: $number}')" 'workflowRun { workflow { id } }'
 }
 
 # GitHub refuses an OAuth app's token in an organization that restricts OAuth
@@ -421,7 +426,12 @@ gh_graphql_try() {
 }
 
 gh_graphql() {
-  if ! gh_graphql_try "$@"; then
+  local optional_field="${3:-}"
+  if ! gh_graphql_try "$1" "$2"; then
+    if [[ -n "$optional_field" && "$gh_error" == *"Resource not accessible"* ]]; then
+      gh_graphql "${1//"$optional_field"/}" "$2"
+      return
+    fi
     if [[ "$gh_error" =~ $restriction_re ]]; then
       restricted_help "${owner:-the organization}" "$([[ -n "$token_file" ]] || echo gh)"
     fi
@@ -452,26 +462,75 @@ gh_rest() {
   fi
 }
 
+ci_defs="$(cat <<'JQ'
+def failed: (.conclusion // .state // "") as $s
+  | ["FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","ERROR"] | index([$s]) != null;
+def action_job($repo):
+  (select(.__typename == "CheckRun" and .checkSuite.app.slug == "github-actions")
+   | (.detailsUrl // "")
+   | capture("^https://github\\.com/(?<repo>[^/]+/[^/]+)/actions/runs/[0-9]+/job/(?<id>[0-9]+)([?#].*)?\\z")
+   | select((.repo | ascii_downcase) == ($repo | ascii_downcase)) | .id) // null;
+def ci_lines:
+  gsub("\r\n?|[\\x{85}\\p{Zl}\\p{Zp}]"; "\n") | split("\n")
+  | map(gsub("\u001b\\[[0-9;]*m|[\\p{Cc}\\p{Cf}]"; "")
+      | if test("(?i)authorization|bearer |password|secret|token[ :=]|api[_-]?key|private key|gh[pousr]_|github_pat_|[a-z0-9+/=_-]{32,}")
+        then "[redacted]" else . end);
+JQ
+)"
+
+job_logs() {
+  local job result
+  while IFS= read -r job; do
+    if result="$(gh_rest GET "repos/$owner/$repo/actions/jobs/$job/logs" |
+        tail -c 32768 | jq -Rsc --arg job "$job" "$ci_defs"'
+          if utf8bytelength >= 32768 then sub("^[^\\n]*"; "") else . end
+          | ci_lines | map(select(length > 0)) | .[-20:] | join("\n") | .[-1500:]
+          | select(length > 0) | {($job): .}')"; then
+      printf '%s\n' "$result"
+    fi
+  done < <(jq -r "$ci_defs"'
+    .data.repository as $r
+    | [$r.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+       | select(failed) | action_job($r.nameWithOwner) // empty] | unique[]' <<<"$1")
+}
+
 # shellcheck disable=SC2016 # a jq program, not shell expansions
-prompt_defs='
+prompt_defs="$ci_defs"'
 def short: .[0:12];
 def cap($n): if length > $n then .[0:$n] + " ...(truncated)" else . end;
 def oneline: tostring | gsub("[\\p{Cc}\\p{Zl}\\p{Zp}]+"; " ");
 def field($n): oneline | cap($n);
 def quoted: cap(1500) | gsub("\r\n?|[\\x{85}\\p{Zl}\\p{Zp}]"; "\n") | split("\n") | map("> " + .) | join("\n");
-def failed: (.conclusion // .state // "") as $s
-  | ["FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","ERROR"] | index([$s]) != null;
 def isbot: (.author.__typename == "Bot") and
   (($bots | length) == 0 or ((.author.login | sub("\\[bot\\]$"; "")) as $l
     | any($bots[]; sub("\\[bot\\]$"; "") == $l)));
 def checkname: (.name // .context // "unnamed") | field(100);
+def check_key:
+  if .__typename == "StatusContext" then [.context]
+  elif .checkSuite.app.slug == null then null
+  elif .checkSuite.app.slug == "github-actions" and .checkSuite.workflowRun.workflow.id == null then null
+  else [.name, .checkSuite.app.slug, .checkSuite.workflowRun.workflow.id] end;
+def base_result($base):
+  check_key as $key
+  | if $key == null or $base.pageInfo.hasNextPage then "unknown"
+    else [$base.nodes[]? | select(check_key == $key)]
+      | if length == 0 then "not reported"
+        elif length > 1 then "ambiguous"
+        else .[0] | .conclusion // .state // .status // "unknown" end
+    end;
+def log_tail($d):
+  if $citext and .checkSuite.app.slug == "github-actions" then
+    action_job($d.repository.nameWithOwner) as $job
+    | if $job and $d.jobLogs[$job] then "\n  Job log tail:\n" + ($d.jobLogs[$job] | quoted)
+      else "\n  Job log tail unavailable." end
+  else "" end;
 def bot_threads($me): .reviewThreads.nodes | map(select((.isResolved | not) and (.comments.nodes[0] | isbot))
   | .comments.nodes |= map(select(isbot or .author.login == $me)));
 def thread_ids: .data as $d | $d.repository.pullRequest | bot_threads($d.viewer.login) | .[0:30] | map(.id);
 def shepherd_prompt($review):
   .data as $d | $d.repository.pullRequest as $pr | ($d.viewer.login) as $me
   | ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // []) as $checks
-  | ([$pr.baseRef.target.statusCheckRollup.contexts.nodes[]? | select(failed) | checkname]) as $basefail
+  | $pr.baseRef.target.statusCheckRollup.contexts as $base
   | ($pr | bot_threads($me)) as $threads
   | ($pr.reviews.nodes | map(select(isbot and ((.body // "") | length) > 0))) as $reviews
   | (if $pr.mergeStateStatus == "BEHIND" then "behind its base"
@@ -516,11 +575,11 @@ def shepherd_prompt($review):
     "## Failing checks on the head commit",
     ( [$checks[] | select(failed)] as $f
       | if ($f | length) == 0 then "None." else
-        ($f[] | checkname as $n
-          | "- \($n): \(.conclusion // .state); also failing on the base branch: \(if ($basefail | index([$n])) != null then "yes" else "no" end)"
+        ($f[] | "- \(checkname): \(.conclusion // .state); base branch: \(base_result($base))"
             + (if .detailsUrl // .targetUrl then " (\(.detailsUrl // .targetUrl | field(300)))" else "" end)
             + ([.annotations.nodes[]? | "\n  - \(.annotationLevel) at \(.path // "" | field(200)):\(.location.start.line)-\(.location.end.line)"
-                + (if $citext then "\n" + (.message | cap(300) | quoted) else "" end)] | join("")))
+                + (if $citext then "\n" + (.message | ci_lines | join("\n") | cap(300) | quoted) else "" end)] | join(""))
+            + log_tail($d))
         end ),
     "",
     "## Checks still running",
@@ -882,6 +941,9 @@ create_task() {
     >/dev/null <<<"$pr_json"; then
     log "#$number conflicts with its base"
     conflict="$(prepare_conflict "$pr_json" "$head_repo" "$branch" "$sha" "$viewer")"
+  fi
+  if [[ "$ci_text" == 1 && -z "$token_file" ]]; then
+    pr_json="$(jq -c --slurpfile logs <(job_logs "$pr_json") '.data.jobLogs = ($logs | add // {})' <<<"$pr_json")"
   fi
   if [[ "$self_review" == 1 ]]; then
     review="$(self_review_scope "$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")" "$sha")"
