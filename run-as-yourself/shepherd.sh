@@ -945,10 +945,46 @@ check_publication_fields() {
     die "the API server changed or dropped publication fields. No Task submitted"
 }
 
+prior_task() {
+  jq -er --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" --argjson failures "$failures" \
+    --arg merge "${backup:+$update_base_sha}" --arg base "$update_base_ref" --arg branch "$branch" --arg repo "$head_url" \
+    --arg session "$session" --arg number "$number" '
+    def previous_failures:
+      try (.metadata.annotations["orka-run-as-yourself/failures"] | fromjson
+        | if type == "array" and all(.[]; type == "array" and length == 4
+            and (.[0] | IN("CheckRun", "StatusContext")) and (.[1] | type == "string")
+            and all(.[2:][]; . == null or type == "string")) then . else null end)
+      catch null;
+    def repeated:
+      any(.[]; . as $past
+        | any($failures[]; .[:3] == $past[:3] and (.[3] == null or $past[3] == null or .[3] == $past[3])));
+    def on_head: .metadata.labels["orka-run-as-yourself/head-sha"] == $sha;
+    def pinned:
+      on_head and (.spec.workspace | .ref == $sha and .expectedRemoteSHA == $sha and
+        .pushBranch == $branch and .publicationGitRepo == $repo);
+    def covers:
+      if $merge != "" then
+        pinned and .spec.workspace.mergeSHA == $merge and .spec.workspace.prBaseBranch == $base
+      elif $mode == "brief" then
+        pinned and .spec.sessionRef.name == $session and
+        .spec.workspace.publication.comment.source == "TaskResult" and
+        .spec.workspace.publication.comment.pullRequestNumber == ($number | tonumber)
+      else on_head or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha) end;
+    [(if has("items") then .items[] else . end)
+      | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
+      | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)]
+    | [.[] | select(.status.delivery.outcome == "VerifiedExact") | previous_failures] as $prior
+    | if $mode == "live" and ($failures | length) > 0 and any($prior[]; . == null) then "unknown"
+      elif $mode == "live" and any($prior[]; . != null and repeated) then "repeat"
+      elif $merge != "" and any(.[]; on_head and (covers | not) and
+        (.status.phase | IN("Succeeded", "Failed", "Cancelled") | not)) then "busy"
+      else [.[] | select(covers) | "\(.metadata.name) \(.status.phase // "Pending")"] | first // "" end'
+}
+
 create_task() {
   local pr_json name existing same="" viewer author head_repo head_url sha branch private repo_label pr_url
   local author_name="" author_email="" message read=false conflict=null attention reason review=null failures
-  local task session="" update_base_ref="" update_base_sha="" backup="" behind
+  local task identity session="" update_base_ref="" update_base_sha="" backup="" behind
   log "Reading $owner/$repo#$number as you"
   pr_json="$(github_query)"
   jq -e '.data.repository.pullRequest != null' >/dev/null <<<"$pr_json" ||
@@ -1012,69 +1048,6 @@ create_task() {
   fi
 
   pr_url="https://github.com/$owner/$repo/pull/$number"
-  name="$(dns_name "${mode_prefix}-${repo:0:20}-$number-${sha:0:7}-$(hash_prefix "$(lower "$owner/$repo")#$number@$sha")")"
-  repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
-  failures="$(jq -c "$ci_defs"'.data.repository.pullRequest | failures' <<<"$pr_json")"
-  if [[ "$dry_run" != 1 ]]; then
-    existing="$(kc -n "$namespace" get tasks \
-      -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
-      jq -er --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" --argjson failures "$failures" '
-        def previous_failures:
-          try (.metadata.annotations["orka-run-as-yourself/failures"] | fromjson
-            | if type == "array" and all(.[]; type == "array" and length == 4
-                and (.[0] | IN("CheckRun", "StatusContext")) and (.[1] | type == "string")
-                and all(.[2:][]; . == null or type == "string")) then . else null end)
-          catch null;
-        def repeated:
-          any(.[]; . as $past
-            | any($failures[]; .[:3] == $past[:3] and (.[3] == null or $past[3] == null or .[3] == $past[3])));
-        [.items[]
-          | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
-          | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)]
-        | [.[] | select(.status.delivery.outcome == "VerifiedExact") | previous_failures] as $prior
-        | if $mode == "live" and ($failures | length) > 0 and any($prior[]; . == null) then "unknown"
-          elif $mode == "live" and any($prior[]; . != null and repeated) then "repeat"
-          else [.[] | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
-              or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
-            | "\(.metadata.name) \(.status.phase // "Pending")"] | first // "" end')"
-    if [[ "$existing" == unknown ]]; then
-      log "skip #$number: a previous verified shepherd commit has unknown failure history"
-      return 0
-    fi
-    if [[ "$existing" == repeat ]]; then
-      log "skip #$number: a previous shepherd commit already ran with this check failing"
-      return 0
-    fi
-    if [[ -z "$existing" ]] && same="$(kc -n "$namespace" get task "$name" -o json 2>/dev/null)"; then
-      if jq -e --arg sha "$sha" --arg url "$pr_url" '
-          (.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase)
-          and .metadata.labels["orka-run-as-yourself/head-sha"] == $sha' >/dev/null <<<"$same"; then
-        existing="$name $(jq -r '.status.phase // ""' <<<"$same")"
-      else
-        log "note: Task $namespace/$name belongs to another pull request or head; using a new name"
-        name="$(dns_name "${name:0:52}-$(date +%s)")"
-      fi
-    fi
-    if [[ -n "$existing" ]]; then
-      if [[ "$force" != 1 ]]; then
-        task_name="${existing%% *}"
-        existing="${existing#* }"
-        log "Task $namespace/$task_name already covers #$number at ${sha:0:12} (phase: ${existing:-Pending}); skipping"
-        created_task=0
-        return 0
-      fi
-      name="$(dns_name "${name:0:52}-$(date +%s)")"
-    fi
-  fi
-  if [[ "$mode_name" == live ]] && jq -e '
-    (.data.repository.pullRequest.commits.nodes[0].commit.message // "") | split("\n")
-    | any(. == "Orka-Shepherd: automated" or . == "Prepared by an Orka agent Task.")' >/dev/null <<<"$pr_json"; then
-    log "skip #$number: the shepherd already pushed this head"
-    return 0
-  fi
-  if [[ "$mode_name" == live && "${head_repo%%/*}" != "$viewer" ]]; then
-    check_push_access "$head_repo"
-  fi
   conflict=null
   if [[ "$update_branch" == 1 || "$review_brief" == 1 ]]; then
     jq -e --arg repo "$owner/$repo" --argjson number "$number" '
@@ -1105,7 +1078,57 @@ create_task() {
       log "skip #$number: already up to date and no repair needed"
       return 0
     fi
-  elif [[ "$shadow" == 0 ]] && jq -e '.data.repository.pullRequest | .mergeable == "CONFLICTING" or .mergeStateStatus == "DIRTY"' \
+  fi
+  identity="$(lower "$owner/$repo")#$number@$sha"
+  if [[ -n "$backup" ]]; then identity+="@$update_base_ref@$update_base_sha"; fi
+  if [[ -n "$session" ]]; then identity+="@$session"; fi
+  name="$(dns_name "${mode_prefix}-${repo:0:20}-$number-${sha:0:7}-$(hash_prefix "$identity")")"
+  repo_label="$(dns_name "${owner}.${repo}" | cut -c1-63 | sed 's/-$//')"
+  failures="$(jq -c "$ci_defs"'.data.repository.pullRequest | failures' <<<"$pr_json")"
+  if [[ "$dry_run" != 1 ]]; then
+    existing="$(kc -n "$namespace" get tasks \
+      -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json | prior_task)"
+    if [[ -z "$existing" ]] && same="$(kc -n "$namespace" get task "$name" -o json 2>/dev/null)"; then
+      existing="$(prior_task <<<"$same")"
+      if [[ -z "$existing" ]]; then
+        log "note: Task $namespace/$name belongs to a different run; using a new name"
+        name="$(dns_name "${name:0:52}-$(date +%s)")"
+      fi
+    fi
+    if [[ "$existing" == unknown ]]; then
+      log "skip #$number: a previous verified shepherd commit has unknown failure history"
+      return 0
+    fi
+    if [[ "$existing" == repeat ]]; then
+      log "skip #$number: a previous shepherd commit already ran with this check failing"
+      return 0
+    fi
+    if [[ "$existing" == busy ]]; then
+      [[ -n "$mine_repo" ]] || die "another write Task is active for this head and does not establish the requested update"
+      log "skip #$number: another write Task is active for this head and does not establish the requested update"
+      return 0
+    fi
+    if [[ -n "$existing" ]]; then
+      if [[ "$force" != 1 ]]; then
+        task_name="${existing%% *}"
+        existing="${existing#* }"
+        log "Task $namespace/$task_name already covers #$number at ${sha:0:12} (phase: ${existing:-Pending}); skipping"
+        created_task=0
+        return 0
+      fi
+      name="$(dns_name "${name:0:52}-$(date +%s)")"
+    fi
+  fi
+  if [[ "$mode_name" == live && -z "$backup" ]] && jq -e '
+    (.data.repository.pullRequest.commits.nodes[0].commit.message // "") | split("\n")
+    | any(. == "Orka-Shepherd: automated" or . == "Prepared by an Orka agent Task.")' >/dev/null <<<"$pr_json"; then
+    log "skip #$number: the shepherd already pushed this head"
+    return 0
+  fi
+  if [[ "$mode_name" == live && "${head_repo%%/*}" != "$viewer" ]]; then
+    check_push_access "$head_repo"
+  fi
+  if [[ "$review_brief" == 0 && "$update_branch" == 0 && "$shadow" == 0 ]] && jq -e '.data.repository.pullRequest | .mergeable == "CONFLICTING" or .mergeStateStatus == "DIRTY"' \
     >/dev/null <<<"$pr_json"; then
     log "#$number conflicts with its base"
     conflict="$(prepare_conflict "$pr_json" "$head_repo" "$branch" "$sha" "$viewer")"

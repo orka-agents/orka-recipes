@@ -38,6 +38,7 @@ case "$*" in
   *'status.phase'*) echo Succeeded ;;
   *'status.delivery.state'*) echo NoChange ;;
   *'get task run -o json') cat "$fixture/wait" ;;
+  *'get task brief-'*' -o json') [[ -f "$fixture/named" ]] && cat "$fixture/named" ;;
   *'port-forward'*) exit 1 ;;
   *) exec read-kubectl "$@" ;;
 esac
@@ -100,6 +101,17 @@ grep -q "already covers" "$fixture/log"
 run "$url"
 jq -e '.spec.workspace.publication==null' "$fixture/task" >/dev/null
 mv "$fixture/task" "$fixture/ordinary"
+jq '.metadata.labels["orka-run-as-yourself/mode"]="brief" | {items:[.]}' "$fixture/ordinary" >"$fixture/tasks"
+cp "$fixture/ordinary" "$fixture/named"
+run --review-brief "$url"
+jq -se '.[0].spec.sessionRef==.[1].spec.sessionRef and .[0].metadata.name!=.[1].metadata.name' \
+  "$fixture/brief" "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/other-brief"
+mv "$fixture/named" "$fixture/named-ordinary"
+jq '.spec.sessionRef.name="unrelated" | {items:[.]}' "$fixture/brief" >"$fixture/tasks"
+run --review-brief "$url"
+mv "$fixture/task" "$fixture/own-brief"
+jq '{items:[.]}' "$fixture/brief" >"$fixture/tasks"
 input '.headRefOid=("c"*40) | .commits.nodes[0].commit.message="Orka-Shepherd: automated"'
 run --mine org/repo --review-brief
 jq -se '.[0].spec.sessionRef==.[1].spec.sessionRef and .[0].metadata.name!=.[1].metadata.name and
@@ -190,5 +202,27 @@ for state in CLEAN BEHIND DIRTY; do
   mv "$fixture/task" "$fixture/merge"
   touch "$fixture/existing"
 done
+input '.'
+jq '.status.phase="Succeeded" | {items:[.]}' "$fixture/current" >"$fixture/tasks"
+run --update-branch "$mine"
+jq -se '.[0].metadata.name!=.[1].metadata.name and .[1].spec.workspace.mergeSHA==("b"*40)' \
+  "$fixture/current" "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/after-repair"
+jq '.status.phase="Failed" | {items:[.]}' "$fixture/after-repair" >"$fixture/tasks"
+input '.'
+run --update-branch --mine me/repo
+grep -q "already covers" "$fixture/log"
+[[ ! -s "$fixture/order" && ! -e "$fixture/task" ]]
+input '.baseRefOid=("d"*40) | .commits.nodes[0].commit.message="Orka-Shepherd: automated"'
+run --update-branch --mine me/repo
+jq -se '.[0].metadata.name!=.[1].metadata.name and .[1].spec.workspace.mergeSHA==("d"*40)' \
+  "$fixture/after-repair" "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/new-base"
+input '.commits.nodes[0].commit.message="Orka-Shepherd: automated"'
+echo '{"items":[]}' >"$fixture/tasks"
+jq -n '{base_commit:{sha:("b"*40)},behind_by:0}' >"$fixture/comparison"
+run --update-branch --force "$mine"
+grep -q "already pushed this head" "$fixture/log"
+[[ ! -s "$fixture/order" && ! -e "$fixture/task" ]]
 [[ ! -e "$fixture/write" ]]
 echo "Publisher merge and review brief checks passed."

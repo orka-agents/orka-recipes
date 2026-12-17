@@ -492,10 +492,12 @@ at the original head. The original head is the first parent. Check the
 delivery and CI before merging the pull request.
 
 An up-to-date branch gets the ordinary shepherd pass. With `--mine`, including
-on a schedule, the script compares new eligible heads and skips those that
-need neither repair nor an update. The [approval](#pull-requests-that-need-you)
-and [repeat](#automated-commits) guards still apply. A one-off `--force` can
-request a merge for a head already checked by a normal run.
+on a schedule, the script compares eligible heads and skips those that
+need neither repair nor an update. It runs once per head and base commit pair.
+A new base can trigger an update even if the shepherd wrote the current head
+or a repair already finished on it. An active repair must finish first.
+The [approval](#pull-requests-that-need-you) and [repeat](#automated-commits)
+guards still apply. Use a one-off `--force` to retry the same merge.
 
 Run `bash tests/publication.sh` to exercise branch updates and review briefs offline.
 
@@ -566,9 +568,10 @@ later run picks the head up if one fails. A branch that is only behind its base
 counts with [`--update-branch`](#bring-your-branch-up-to-date). Threads from people don't count
 either, because the agent works only on bot feedback. When GitHub hasn't yet
 worked out whether a branch conflicts, `--mine` asks once more a few seconds
-later, and otherwise leaves the head for the next run. A head is shepherded once: when you push a new
-commit, the next run picks it up, and a commit the shepherd pushed itself is
-not shepherded again, so the agent can't loop on its own work. It needs no label and no rights on
+later, and otherwise leaves the head for the next run. Ordinary repairs run
+once per head and skip commits the shepherd pushed itself. Branch updates
+also track the base commit. Review briefs have separate history.
+The script needs no label and no rights on
 the repository beyond your own pull requests, so it works as an outside
 contributor whose branches live on a fork.
 
@@ -976,8 +979,9 @@ on a schedule, to mark the commit with `Orka-Shepherd: automated`. It can
 sit alongside `--signoff`. The marker is optional and independent of the
 repeat check.
 
-The shepherd leaves its own head commits alone, even with `--force`. If you
-push a new commit and a check still fails, the script looks at earlier Tasks
+Ordinary repairs skip the shepherd's own head commits, even with `--force`.
+A review brief can still run, and `--update-branch` can merge a newer base.
+If a check still fails, the script looks at earlier Tasks
 for this pull request in the same namespace. When one published a verified
 commit with that check failing, the script skips the whole write Task and
 leaves the next fix to you. A read-only `--shadow` run is still available.
@@ -1062,8 +1066,8 @@ for that.
   `shepherd.sh` read it when it created the Task. By default that includes
   annotation locations and excludes annotation messages and logs. See
   [CI evidence](#ci-evidence) before using `--ci-text` to share them.
-- **One run per head.** `--mine` shepherds each head commit once. A run that
-  ended without fixing everything waits for the head to change. A one-off
+- **One run per head.** Ordinary `--mine` repairs wait for a new head before
+  trying again. Branch updates also run when the base advances. A one-off
   `--force` can retry a run subject to the [approval](#pull-requests-that-need-you)
   and [repeat](#automated-commits) checks.
 - **The monitor works by label.** It has no "authored by me" filter, so you need
