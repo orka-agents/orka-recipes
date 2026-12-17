@@ -38,6 +38,7 @@ ci_text=0
 self_review=0
 update_branch=0
 review_brief=0
+toolbox=""
 timeout="45m"
 schedule=""
 label="shepherd"
@@ -119,6 +120,9 @@ Options:
                             conflicting, in your own same-repository PRs only
   --review-brief            review only and have Orka post or update one public
                             brief per PR. Includes --self-review, makes no fixes
+  --toolbox IMAGE           require an isolated /usr/local/bin/orka-check pass
+                            before any push. Pin the image by sha256 digest
+                            without a tag (one pull request or --mine)
   --any-author              allow a pull request that you did not open
   --force                   start another run for a head that already has one
   --wait                    wait for the Task and print its summary
@@ -172,6 +176,7 @@ while [[ $# -gt 0 ]]; do
     --self-review) self_review=1; shift ;;
     --update-branch) update_branch=1; shift ;;
     --review-brief) review_brief=1; shift ;;
+    --toolbox) toolbox="${2:?--toolbox needs an image pinned by digest}"; shift 2 ;;
     --any-author) any_author=1; shift ;;
     --force) force=1; shift ;;
     --wait) wait_task=1; shift ;;
@@ -205,6 +210,16 @@ elif [[ -n "$mine_repo" ]]; then
   [[ "$force" == 0 ]] || die "--mine runs each head once; use --force with a pull request URL instead"
 else
   [[ -n "$target" ]] || { usage >&2; exit 2; }
+fi
+if [[ -n "$toolbox" ]]; then
+  [[ -z "$wait_only_task" && "$shadow$review_brief" == 00 && ( -z "$schedule" || -n "$mine_repo" ) ]] ||
+    die "--toolbox needs a new repair Task for a pull request URL or --mine"
+  image_part='[a-z0-9]+((\.|__?|-+)[a-z0-9]+)*'
+  host_part='[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?'
+  image_host="($host_part(\.$host_part)*|\[[0-9a-fA-F:]+\])(:[0-9]+)?"
+  image_pattern="^($image_host/)?($image_part/)*$image_part@sha256:[a-f0-9]{64}$"
+  [[ ${#toolbox} -le 512 && "$toolbox" =~ $image_pattern ]] ||
+    die "--toolbox needs an image pinned by sha256 digest with no tag"
 fi
 if [[ "$update_branch" == 1 || "$review_brief" == 1 ]]; then
   [[ -z "$wait_only_task" && "$shadow" == 0 && ( -z "$schedule" || -n "$mine_repo" ) ]] ||
@@ -702,13 +717,14 @@ task_jq='{
       publicationGitRepo: $repo,
       pushBranch: $branch,
       expectedRemoteSHA: $sha,
-      publicationCredentialRef: {name: $secret},
       commitMessage: $message,
       denyRepositoryControlPaths: true,
       rejectSecretLikeContent: true,
       rejectBinaryFiles: true,
       maxChangedFiles: 50
     }
+    + (if $toolbox == "" then {publicationCredentialRef: {name: $secret}}
+       else {publication: {validation: {image: $toolbox, publicationCredentialRef: {name: $secret}}}} end)
     + (if $read then {readCredentialRef: {name: $secret}, publicationReadCredentialRef: {name: $secret}} else {} end)
     + (if $conflict.merge then {
         mergeSHA: .data.repository.pullRequest.baseRefOid, prBaseBranch: .data.repository.pullRequest.baseRefName
@@ -829,6 +845,8 @@ prepare_conflict() {
   ref="backup/$branch-${sha:0:7}"
   if [[ "${target%%/*}" != "$viewer" ]]; then
     log "note: no backup branch: $target is not your own repository, and the run does not rewrite the branch"
+  elif [[ -n "$toolbox" ]]; then
+    backup="$ref"
   elif [[ "$dry_run" == 1 ]]; then
     log "dry run: would push the backup branch $ref to $target"
   else
@@ -948,7 +966,7 @@ check_publication_fields() {
 prior_task() {
   jq -er --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" --argjson failures "$failures" \
     --arg merge "${backup:+$update_base_sha}" --arg base "$update_base_ref" --arg branch "$branch" --arg repo "$head_url" \
-    --arg session "$session" --arg number "$number" '
+    --arg session "$session" --arg number "$number" --arg image "$toolbox" --arg secret "$token_secret" '
     def previous_failures:
       try (.metadata.annotations["orka-run-as-yourself/failures"] | fromjson
         | if type == "array" and all(.[]; type == "array" and length == 4
@@ -970,6 +988,9 @@ prior_task() {
         .spec.workspace.publication.comment.source == "TaskResult" and
         .spec.workspace.publication.comment.pullRequestNumber == ($number | tonumber)
       else on_head or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha) end;
+    def checked:
+      $image == "" or (pinned and (.spec.workspace | .publicationCredentialRef == null and
+        .publication.validation.image == $image and .publication.validation.publicationCredentialRef.name == $secret));
     [(if has("items") then .items[] else . end)
       | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
       | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)]
@@ -978,7 +999,12 @@ prior_task() {
       elif $mode == "live" and any($prior[]; . != null and repeated) then "repeat"
       elif $merge != "" and any(.[]; on_head and (covers | not) and
         (.status.phase | IN("Succeeded", "Failed", "Cancelled") | not)) then "busy"
-      else [.[] | select(covers) | "\(.metadata.name) \(.status.phase // "Pending")"] | first // "" end'
+      else map(select(covers))
+        | if length == 0 then ""
+          else (map(select(checked)) | first | if . == null then "unchecked"
+            else "\(.metadata.name) \(.status.phase // "Pending")" end)
+          end
+      end'
 }
 
 create_task() {
@@ -1049,7 +1075,7 @@ create_task() {
 
   pr_url="https://github.com/$owner/$repo/pull/$number"
   conflict=null
-  if [[ "$update_branch" == 1 || "$review_brief" == 1 ]]; then
+  if [[ "$update_branch" == 1 || "$review_brief" == 1 || -n "$toolbox" ]]; then
     jq -e --arg repo "$owner/$repo" --argjson number "$number" '
       .data.repository as $r | $r.pullRequest
       | ($r.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and .number == $number
@@ -1110,6 +1136,11 @@ create_task() {
     fi
     if [[ -n "$existing" ]]; then
       if [[ "$force" != 1 ]]; then
+        if [[ "$existing" == unchecked ]]; then
+          [[ -n "$mine_repo" ]] || die "the existing Task does not establish the requested --toolbox check for this head"
+          log "skip #$number: the existing Task does not establish the requested --toolbox check for this head"
+          return 0
+        fi
         task_name="${existing%% *}"
         existing="${existing#* }"
         log "Task $namespace/$task_name already covers #$number at ${sha:0:12} (phase: ${existing:-Pending}); skipping"
@@ -1132,6 +1163,7 @@ create_task() {
     >/dev/null <<<"$pr_json"; then
     log "#$number conflicts with its base"
     conflict="$(prepare_conflict "$pr_json" "$head_repo" "$branch" "$sha" "$viewer")"
+    if [[ -n "$toolbox" ]]; then backup="$(jq -r .backup <<<"$conflict")"; fi
   fi
   if [[ "$ci_text" == 1 && -z "$token_file" ]]; then
     pr_json="$(jq -c --slurpfile logs <(job_logs "$pr_json") '.data.jobLogs = ($logs | add // {})' <<<"$pr_json")"
@@ -1140,6 +1172,7 @@ create_task() {
     review="$(self_review_scope "$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")" "$sha")"
   fi
   task="$(jq --arg name "$name" --arg ns "$namespace" --arg agent "$agent" \
+    --arg toolbox "$toolbox" \
     --arg mode "$mode_name" --arg session "$session" --argjson brief "$([[ "$review_brief" == 1 ]] && echo true || echo false)" \
     --arg timeout "$timeout" --arg url "$pr_url" \
     --arg repo "$head_url" --arg sha "$sha" --arg branch "$branch" --arg secret "$token_secret" \
@@ -1150,10 +1183,10 @@ create_task() {
     --argjson review "$review" --argjson shadow "$([[ "$shadow" == 1 ]] && echo true || echo false)" \
     "$prompt_defs $task_jq" <<<"$pr_json")"
   if [[ "$dry_run" == 0 && "$shadow" == 0 ]]; then
-    if [[ "$review_brief" == 1 || -n "$backup" ]]; then check_publication_fields "$task"; fi
+    if [[ "$review_brief" == 1 || -n "$backup" || -n "$toolbox" ]]; then check_publication_fields "$task"; fi
     if [[ -n "$backup" ]]; then
       check_approval "$sha" "$branch" "$head_repo" "$update_base_ref" "$update_base_sha" || return 0
-      make_backup "$head_repo" "$backup" "$sha" >/dev/null || die "no verified backup. No merge Task submitted"
+      make_backup "$head_repo" "$backup" "$sha" >/dev/null || die "no verified backup. No Task submitted"
     fi
     check_approval "$sha" "$branch" "$head_repo" "$update_base_ref" "$update_base_sha" || return 0
   fi
@@ -1460,6 +1493,7 @@ create_cronjob() {
   [[ "$self_review" == 0 ]] || run_args+=(--self-review)
   [[ "$update_branch" == 0 ]] || run_args+=(--update-branch)
   [[ "$review_brief" == 0 ]] || run_args+=(--review-brief)
+  [[ -z "$toolbox" ]] || run_args+=(--toolbox "$toolbox")
   [[ "$shadow" == 0 ]] || run_args+=(--shadow)
   for bot in "${bots[@]+"${bots[@]}"}"; do run_args+=(--bot "$bot"); done
 

@@ -224,5 +224,69 @@ jq -n '{base_commit:{sha:("b"*40)},behind_by:0}' >"$fixture/comparison"
 run --update-branch --force "$mine"
 grep -q "already pushed this head" "$fixture/log"
 [[ ! -s "$fixture/order" && ! -e "$fixture/task" ]]
+digest="$(printf 'a%.0s' {1..64})"
+image="registry.orka.ai:5000/owner/checks@sha256:$digest"
+input '.'
+for invalid in "repo:v1" "repo:v1@sha256:$digest" "repo@sha256:${digest:1}" "repo@sha256:${digest}a" \
+  "repo@sha256:A${digest:1}" "repo@sha512:$digest" "repo @sha256:$digest" "../repo@sha256:$digest" \
+  "registry..invalid/repo@sha256:$digest" \
+  "https://registry.orka.ai/repo@sha256:$digest" "user@registry.orka.ai/repo@sha256:$digest" \
+  "registry.orka.ai/$(printf 'part/%.0s' {1..101})repo@sha256:$digest"; do
+  refuse 'needs an image pinned' --toolbox "$invalid" "$mine"
+done
+refuse 'needs a new repair Task' --toolbox "$image" --shadow "$mine"
+refuse 'needs a new repair Task' --toolbox "$image" --review-brief "$mine"
+refuse 'needs a new repair Task' --toolbox "$image" --wait --task run
+refuse 'needs a new repair Task' --toolbox "$image" --schedule '*/30 * * * *' https://github.com/me/repo
+[[ ! -s "$fixture/order" ]]
+run --dry-run --toolbox "$image" --mine me/repo --schedule '*/30 * * * *'
+jq -se --arg image "$image" 'any(.[]; .kind=="CronJob" and
+  (.spec.jobTemplate.spec.template.spec.containers[0].args | index(["--toolbox", $image]) != null))' "$fixture/out" >/dev/null
+run --toolbox "$image" --read-with-token always --signing-key-secret signing --token-secret personal "$mine"
+[[ "$(paste -sd , "$fixture/order")" == preflight,submit ]]
+jq -e --arg image "$image" '.spec.sessionRef==null and (.spec.workspace |
+  .intent=="write" and .ref==.expectedRemoteSHA and .ref==("a"*40) and .branch==null and .subPath==null and
+  (has("publicationCredentialRef") | not) and .publication=={validation:{image:$image,publicationCredentialRef:{name:"personal"}}}
+  and .readCredentialRef.name=="personal" and .publicationReadCredentialRef.name=="personal" and
+  .commitSigningCredentialRef.name=="signing")' "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/validated"
+jq '.metadata.name="prior" | {items:[.]}' "$fixture/validated" >"$fixture/tasks"
+run --toolbox "$image" --token-secret personal "$mine"
+grep -q 'already covers' "$fixture/log"
+refuse 'does not establish' --toolbox "repo@sha256:$digest" --token-secret personal "$mine"
+jq '.metadata.name="prior" | {items:[.]}' "$fixture/current" >"$fixture/tasks"
+refuse 'does not establish' --toolbox "$image" --wait "$mine"
+run --toolbox "$image" --update-branch --mine me/repo
+grep -q 'does not establish' "$fixture/log"
+[[ ! -e "$fixture/task" ]]
+echo '{"items":[]}' >"$fixture/tasks"
+for mutation in 'del(.spec.workspace.publication.validation)' '.spec.workspace.publicationCredentialRef={name:"unrestricted"}' \
+  '.spec.workspace.publication.validation.image="repo:latest"' 'del(.spec.workspace.publication.validation.publicationCredentialRef)'; do
+  input '.mergeStateStatus="DIRTY"'
+  mutation="$mutation" refuse 'dropped publication fields' --toolbox "$image" "$mine"
+  [[ "$(cat "$fixture/order")" == preflight ]]
+done
+input '.mergeStateStatus="BEHIND"'
+run --mine me/repo --update-branch --toolbox "$image"
+[[ "$(paste -sd , "$fixture/order")" == preflight,backup,verify,submit ]]
+jq -e --arg image "$image" '.spec.workspace | .mergeSHA==("b"*40) and .prBaseBranch=="main" and
+  .publication.validation.image==$image and .publicationCredentialRef==null' "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/checked-merge"
+input '.'
+jq -s '{items:[.[0],.[1]]}' "$fixture/merge" "$fixture/checked-merge" >"$fixture/tasks"
+run --update-branch --toolbox "$image" "$mine"
+grep -q "already covers" "$fixture/log"
+[[ ! -s "$fixture/order" && ! -e "$fixture/task" ]]
+refuse 'does not establish' --update-branch --toolbox "repo@sha256:$digest" "$mine"
+jq '.status.phase="Succeeded" | {items:[.]}' "$fixture/validated" >"$fixture/tasks"
+run --update-branch --toolbox "$image" "$mine"
+jq -e --arg image "$image" '.spec.workspace | .mergeSHA==("b"*40) and .publication.validation.image==$image' "$fixture/task" >/dev/null
+mv "$fixture/task" "$fixture/after-check"
+echo '{"items":[]}' >"$fixture/tasks"
+input '.mergeStateStatus="DIRTY"'
+run --toolbox "$image" "$mine"
+[[ "$(paste -sd , "$fixture/order")" == preflight,backup,verify,submit ]]
+jq -e '.spec.workspace.mergeSHA==null and .metadata.annotations["orka-run-as-yourself/backup-branch"]=="backup/topic-aaaaaaa"' \
+  "$fixture/task" >/dev/null
 [[ ! -e "$fixture/write" ]]
-echo "Publisher merge and review brief checks passed."
+echo "Publisher merge, review brief and toolbox checks passed."

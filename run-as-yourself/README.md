@@ -100,13 +100,15 @@ proxy, the four workspace credential roles, commit author, message and SSH
 signing fields, `expectedRemoteSHA` for pushing onto an existing branch, and
 `RepositoryMonitor` repairs of fork pull requests and bot review threads.
 
-Two optional flags need newer Orka components. Use matching Task CRDs,
+Three optional flags need newer Orka components. Use matching Task CRDs,
 controller, publisher and runtime images with support for
 [base merges](https://github.com/orka-agents/orka/issues/1806) for
-`--update-branch` or [publication comments](https://github.com/orka-agents/orka/issues/1765)
-for `--review-brief`. Installing the API fields alone is insufficient.
+`--update-branch`, [publication comments](https://github.com/orka-agents/orka/issues/1765)
+for `--review-brief` or [validation before a push](#check-a-change-before-pushing)
+for `--toolbox`. Installing the API fields alone is insufficient.
 The script checks that the API server preserves the requested fields before
-submitting the Task. Orka checks publisher support before the prompt.
+submitting the Task. Orka checks publisher support for merges and review
+briefs before the prompt.
 To try a development build, clone `github.com/orka-agents/orka` and pass
 `--orka-chart <checkout>/manifest_staging/charts/orka` to `setup.sh`. Orka's
 [installation guide](https://orka-agents.github.io/orka/docs/installation)
@@ -499,7 +501,53 @@ or a repair already finished on it. An active repair must finish first.
 The [approval](#pull-requests-that-need-you) and [repeat](#automated-commits)
 guards still apply. Use a one-off `--force` to retry the same merge.
 
-Run `bash tests/publication.sh` to exercise branch updates and review briefs offline.
+### Check a change before pushing
+
+Use `--toolbox IMAGE` to require your repository's checks to pass before
+Orka pushes a fix. Supply a trusted image you built with your check script
+and its dependencies. Pin it by digest and omit the tag.
+
+```bash
+./shepherd.sh --wait --toolbox "ghcr.io/$owner/repo-check@sha256:$digest" "$pr_url"
+```
+
+Set `owner` to the image owner, `digest` to the 64 lowercase hex digits
+from the published image and `pr_url` to your pull request URL. Use the
+same flag with `--update-branch` to check the merge, or with `--mine`,
+including on a schedule. Review briefs, shadow runs, existing Tasks and
+the labelled monitor don't take this option.
+
+The image must provide `/bin/sh` and an executable `/usr/local/bin/orka-check`.
+Orka starts the latter through the shell in a separate check container. It
+sees a read-only checkout of the pinned head with the proposed changes
+applied, writable `/tmp`, no network and no credentials. Use a cluster that
+enforces NetworkPolicy. Bake all tools and dependencies into the image or
+vendor them in the repository. Keep keys
+and other secrets out of the image. For example, a Go repository with
+vendored dependencies could install this executable in its check image.
+
+```sh
+#!/bin/sh
+set -eu
+export HOME=/tmp GOCACHE=/tmp/go-build GOTOOLCHAIN=local GOPROXY=off
+exec go test -mod=vendor ./...
+```
+
+The agent cannot change the check command or choose its image. Orka
+suppresses check output. A failing check, timeout, unavailable isolation
+or mismatch between the checked change and the proposed push stops
+publication. With `--wait` inspect the delivery reason. `NoChange` means
+there was nothing to push and no check ran.
+
+The script asks the API server to validate the new fields before submission.
+The push Secret reference is scoped to `workspace.publication.validation`.
+An older controller that ignores this field sees no push credential.
+Adding the flag to a run already in progress cannot protect that run.
+The script refuses to follow an existing Task with a different check
+image or no validation. On a schedule it skips that head and says why.
+
+Run `bash tests/publication.sh` to exercise the branch update, review brief
+and toolbox options offline.
 
 ### Conflicts
 
@@ -1047,11 +1095,11 @@ see Orka's [runtime skills guide](https://orka-agents.github.io/orka/docs/guides
 | `codex` | OpenAI Responses | GPT and Codex models on your plan; the default is `gpt-5.3-codex` at `--effort medium`, and it also takes `--effort none`. Works for one-off runs and the schedule. Always has a shell. |
 | `copilot` | OpenAI Responses | Copilot CLI with your plan's GPT models, and no `--effort`. One-off runs only: `RepositoryMonitor` refuses it, it can't load runtime skills, and its instructions can't contain an at sign. |
 
-All three reach your plan the same way: runtime, Orka's provider proxy, Vekil,
-Copilot. The built-in runtime images have no language toolchains, so the agent
-can read and edit code but can't build it or run tests. Give it a toolbox
-(Orka's [toolboxes guide](https://orka-agents.github.io/orka/docs/guides/toolboxes))
-for that.
+All three reach your plan through Orka's provider proxy and Vekil. The
+built-in runtime images lack language toolchains. The recipe's
+[`--toolbox` option](#check-a-change-before-pushing) runs a separate check
+after the agent finishes. See Orka's [runtime toolboxes guide](https://orka-agents.github.io/orka/docs/guides/toolboxes)
+to give the agent additional tools during its run.
 
 ## Limits
 
@@ -1101,6 +1149,7 @@ App installation tokens per publisher operation.
 | Task fails at once, or stays Pending | `kubectl -n orka-system get agent pr-shepherd -o yaml` and `kubectl -n orka-system get runtimepools`. The model must be one `/v1/models` lists. |
 | `WorkspaceUnsupported`: resolve source workspace | The clone was refused: a private repository read without a token, or a revoked token. |
 | `DeliveryConflict`, remote branch unchanged | The push was refused (token revoked, or no write access to the head repository), or the branch moved during the run. Run `shepherd.sh` again for the new head. |
+| `PrePushPatchValidationFailed`, `PrePushPatchValidationConflict`, `PublicationValidationTimeout` or `PublicationValidationUnavailable` | Check the pinned image, its offline dependencies, the checkout and cluster support for isolated validation. The change was withheld. |
 | `CredentialBlocked` | The Secret changed or disappeared during the run. |
 | CronJob run fails | `kubectl -n orka-system logs job/<job>`. "the GitHub API refused the request" means the token in `github-as-me` is invalid or can't reach GitHub. |
 | Monitor `RunFailed` with 401 | The token in `github-as-me-*` is invalid; refresh with `setup.sh --only-token`. |
