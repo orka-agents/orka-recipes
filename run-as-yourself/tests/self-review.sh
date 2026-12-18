@@ -22,7 +22,7 @@ case "$*" in
     jq --arg head "$head" --arg base "$base" '
       {number:7, state:"OPEN", author:{login:"me"}, title:"Fix parser", url:"https://github.com/example/project/pull/7",
        isDraft:false, repository:{nameWithOwner:"example/project"}, headRepository:{nameWithOwner:"me/project"},
-       headRefName:"parser", headRefOid:$head, baseRefName:"main", baseRefOid:$base, mergeable:"MERGEABLE",
+       headRefName:"parser", headRefOid:$head, baseRefName:"main", baseRef:{name:"main",target:{oid:$base}}, mergeable:"MERGEABLE",
        mergeStateStatus:"CLEAN", reviewDecision:null, latestOpinionatedReviews:{nodes:[],pageInfo:{hasNextPage:false}},
        reviewThreads:{nodes:[]}, reviews:{nodes:[]}, commits:{nodes:[]}} as $pr
       | {data:{viewer:{login:"me",databaseId:1},repository:{nameWithOwner:"example/project",pullRequest:$pr},

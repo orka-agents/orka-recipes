@@ -477,9 +477,9 @@ is why this runs as you, from your `gh` login.
 ```
 
 Use this for a branch in your own base repository. The script skips forks
-and organization repositories with this flag. It compares the base and head
-commits, even when GitHub reports a clean branch. If the head is behind, it
-creates `backup/<branch>-<short sha>` and reads the ref back. A failed backup
+and organization repositories with this flag. It compares the current base
+branch tip with the head, even when GitHub still reports a clean pull request
+against an older base. If the head is behind, it creates `backup/<branch>-<short sha>` and reads the ref back. A failed backup
 or one pointing anywhere else stops the run. The script checks the head,
 base and approvals before the backup and again before Task submission.
 
@@ -488,8 +488,10 @@ with `prBaseBranch`. The publisher prepares the merge. The agent sees the
 merged files, resolves conflicts it can verify, and reports its deliberate
 edits to cleanly merged paths. Orka checks the result, refuses unresolved
 conflicts and pushes a two-parent commit only if the branch still points
-at the original head. The original head is the first parent. Check the
-delivery and CI before merging the pull request.
+at the original head. The original head is the first parent. If the base
+advances after submission, the publisher can still merge the pinned commit
+while it remains reachable from that branch. Check the delivery, current
+base and CI before merging the pull request.
 
 An up-to-date branch gets the ordinary shepherd pass. With `--mine`, including
 on a schedule, the script compares eligible heads and skips those that

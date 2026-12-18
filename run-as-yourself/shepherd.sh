@@ -372,10 +372,10 @@ github_query() {
       latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
       comments(last: 30) { nodes { author { login } createdAt } }
       author { login }
-      baseRefName baseRefOid headRefName headRefOid
+      baseRefName headRefName headRefOid
       isCrossRepository maintainerCanModify mergeable mergeStateStatus
       headRepository { nameWithOwner url isPrivate }
-      baseRef { target { ... on Commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
+      baseRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
         __typename
         ... on CheckRun { name status conclusion checkSuite { app { slug } workflowRun { workflow { id } } } }
         ... on StatusContext { context state } } } } } } }
@@ -601,7 +601,7 @@ def shepherd_prompt($review):
     "Pull request: #\($pr.number) by \($pr.author.login)\(if $pr.isDraft then " (draft)" else "" end)",
     "Title:",
     ($pr.title | cap(300) | quoted),
-    "Base: \($d.repository.nameWithOwner) branch \($pr.baseRefName | field(200)) at \($pr.baseRefOid | short)",
+    "Base: \($d.repository.nameWithOwner) branch \($pr.baseRefName | field(200)) at \($pr.baseRef.target.oid | short)",
     "Head: \($pr.headRepository.nameWithOwner) branch \($pr.headRefName | field(200)) at \($pr.headRefOid | short) (checkout baseline)",
     "From a fork: \(if $pr.isCrossRepository then "yes" else "no" end)",
     "Branch state: \($branch) (mergeable \($pr.mergeable), merge state \($pr.mergeStateStatus))",
@@ -711,7 +711,7 @@ task_jq='{
     }
     + (if $read then {readCredentialRef: {name: $secret}, publicationReadCredentialRef: {name: $secret}} else {} end)
     + (if $conflict.merge then {
-        mergeSHA: .data.repository.pullRequest.baseRefOid, prBaseBranch: .data.repository.pullRequest.baseRefName
+        mergeSHA: .data.repository.pullRequest.baseRef.target.oid, prBaseBranch: .data.repository.pullRequest.baseRefName
       } else {} end)
     + (if $brief then {
         gitRepo: ("https://github.com/" + .data.repository.nameWithOwner + ".git"),
@@ -825,7 +825,7 @@ conflict_files() {
 prepare_conflict() {
   local pr_json="$1" target="$2" branch="$3" sha="$4" viewer="$5" base base_sha backup="" ref files commands
   base="$(jq -r '.data.repository.pullRequest.baseRefName' <<<"$pr_json")"
-  base_sha="$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")"
+  base_sha="$(jq -r '.data.repository.pullRequest.baseRef.target.oid' <<<"$pr_json")"
   ref="backup/$branch-${sha:0:7}"
   if [[ "${target%%/*}" != "$viewer" ]]; then
     log "note: no backup branch: $target is not your own repository, and the run does not rewrite the branch"
@@ -883,7 +883,7 @@ check_approval() {
   current="$(gh_graphql 'query($owner: String!, $repo: String!, $number: Int!) {
     repository(owner: $owner, name: $repo) {
       pullRequest(number: $number) {
-        state headRefOid headRefName headRepository { nameWithOwner } baseRefName baseRefOid reviewDecision
+        state headRefOid headRefName headRepository { nameWithOwner } baseRefName baseRef { name target { ... on Commit { oid } } } reviewDecision
         latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
       }
     }
@@ -893,7 +893,7 @@ check_approval() {
     --arg base "${4:-}" --arg base_sha "${5:-}" "$review_defs"'
     .data.repository.pullRequest
     | if .state != "OPEN" or .headRefOid != $sha or .headRefName != $branch or .headRepository.nameWithOwner != $repo
-         or ($base_sha != "" and (.baseRefName != $base or .baseRefOid != $base_sha))
+         or ($base_sha != "" and (.baseRefName != $base or .baseRef.name != $base or .baseRef.target.oid != $base_sha))
       then "pull request changed before submission" else approval end' <<<"$current")" || die "could not check #$number"
   [[ -z "$reason" ]] || { log "skip #$number: $reason"; return 1; }
 }
@@ -1053,11 +1053,12 @@ create_task() {
     jq -e --arg repo "$owner/$repo" --argjson number "$number" '
       .data.repository as $r | $r.pullRequest
       | ($r.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and .number == $number
-        and (.headRefOid | test("^[a-f0-9]{40}\\z")) and (.baseRefOid | test("^[a-f0-9]{40}\\z"))
+        and (.headRefOid | test("^[a-f0-9]{40}\\z")) and (.baseRef.name == .baseRefName)
+        and (.baseRef.target.oid // "" | test("^[a-f0-9]{40}\\z"))
         and (.headRefName | length > 0) and (.baseRefName | length > 0)' >/dev/null <<<"$pr_json" ||
       die "could not verify the pull request and its head and base"
     update_base_ref="$(jq -r '.data.repository.pullRequest.baseRefName' <<<"$pr_json")"
-    update_base_sha="$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")"
+    update_base_sha="$(jq -r '.data.repository.pullRequest.baseRef.target.oid' <<<"$pr_json")"
   fi
   if [[ "$review_brief" == 1 ]]; then
     session="brief-$(hash_prefix "$(lower "$viewer/$owner/$repo")#$number" 48)"
@@ -1137,7 +1138,7 @@ create_task() {
     pr_json="$(jq -c --slurpfile logs <(job_logs "$pr_json") '.data.jobLogs = ($logs | add // {})' <<<"$pr_json")"
   fi
   if [[ "$self_review" == 1 ]]; then
-    review="$(self_review_scope "$(jq -r '.data.repository.pullRequest.baseRefOid' <<<"$pr_json")" "$sha")"
+    review="$(self_review_scope "$(jq -r '.data.repository.pullRequest.baseRef.target.oid' <<<"$pr_json")" "$sha")"
   fi
   task="$(jq --arg name "$name" --arg ns "$namespace" --arg agent "$agent" \
     --arg mode "$mode_name" --arg session "$session" --argjson brief "$([[ "$review_brief" == 1 ]] && echo true || echo false)" \
