@@ -1793,8 +1793,14 @@ fi
 wait_for_task
 fetch_summary
 if [[ -n "$summary" ]] && jq -e '.spec.workspace.mergeSHA != null' >/dev/null <<<"$task_json"; then
+  if [[ "$summary" == '```json'$'\n'*$'\n''```' ]]; then
+    [[ "$post_comment$resolve_threads$reply_declines" == 000 ]] ||
+      die "fenced merge summary is for display only. Check delivery before posting"
+    summary="${summary#'```json'$'\n'}"
+    summary="${summary%$'\n''```'}"
+  fi
   summary="$(jq -ers '
-    select(length == 1) | .[0] | select(.summary | strings | length > 0) | .summary,
+    select(length == 1) | .[0] | objects | select(.summary | strings | test("\\S")) | .summary,
       "```shepherd-threads", ({fixed,declined} | tojson), "```"' <<<"$summary")" ||
     die "invalid merge summary. Check delivery and the Task result before continuing"
 fi
