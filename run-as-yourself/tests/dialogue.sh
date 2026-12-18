@@ -167,6 +167,13 @@ edit_pr '.reviewThreads.nodes[0].comments.nodes[-1].author.login="helper"'
 check "$resolve" --resolve-threads
 edit_pr '.reviewThreads.nodes[0].comments.nodes[-1].createdAt=.reviewThreads.nodes[0].comments.nodes[-2].createdAt'
 check "$resolve" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments.nodes |= .[:2] + [(.[-1] | .body="Checking…")] + .[2:]'
+check "$resolve" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments.nodes[-2].author.login="other"'
+check "$no_writes" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments.nodes[-2].author.login="helper" | .reviewThreads.nodes[0].comments.nodes |= . + [(.[-1] | .body="Still failing")]'
+check "$no_writes" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments.nodes |= [.[0], .[1], .[3]]'
 edit_pr '.reviewThreads.nodes[0].comments.nodes |= .[:1] + [{author:{__typename:"User",login:"person"}}] + .[1:]'
 check "$no_writes" --resolve-threads
 edit_pr '.reviewThreads.nodes[0].comments.nodes |= [.[0],.[2],.[1],.[3]]'

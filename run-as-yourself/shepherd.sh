@@ -1422,7 +1422,7 @@ thread_action() {
   jq -r --arg id "$1" --arg body "$2" --argjson changed "$3" --arg kind "$4" --arg updated "$5" --argjson resolve "$resolve_threads" '
     [.data.repository.pullRequest.reviewThreads.nodes[] | select(.id == $id)][0]
     | .path as $path | .comments.nodes as $c
-    | ([$c[]? | select(.viewerDidAuthor and .body == $body)] | last) as $reply
+    | ([$c // [] | to_entries[] | select(.value.viewerDidAuthor and .value.body == $body) | .key] | last) as $reply
     | if . == null then "it is no longer on the pull request"
       elif .isResolved != false then "it is already resolved"
       elif $c[0].author.__typename != "Bot" then "it was not opened by a bot"
@@ -1432,8 +1432,8 @@ thread_action() {
       elif $kind == "fixed" and ($changed | index([$path])) == null then "the run did not change its file"
       elif $reply == null then "reply"
       elif $resolve == 0 then "already replied"
-      elif $c[-1] == $reply and (now - ($reply.createdAt | fromdateiso8601)) >= 86400 then "resolve"
-      elif $c[-2] == $reply and $c[-1].author == $c[0].author
+      elif $reply == ($c | length) - 1 and (now - ($c[$reply].createdAt | fromdateiso8601)) >= 86400 then "resolve"
+      elif $reply < ($c | length) - 1 and all($c[$reply + 1:][]; .author == $c[0].author)
         and ($c[-1].body | test("^\\s*(accepted|resolved|fixed|lgtm|looks good to me)[.!]?\\s*$"; "i")) then "resolve"
       else "waiting for bot acceptance or a day of silence" end'
 }
