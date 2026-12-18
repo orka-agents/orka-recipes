@@ -493,6 +493,11 @@ advances after submission, the publisher can still merge the pinned commit
 while it remains reachable from that branch. Check the delivery, current
 base and CI before merging the pull request.
 
+The merge result must be one JSON object. If a model wraps that object in
+a single `json` code block, `--wait` can display the summary locally. It
+cannot use that block to post comments, reply to reviews or resolve threads.
+Always check the reported delivery before retrying a write.
+
 An up-to-date branch gets the ordinary shepherd pass. With `--mine`, including
 on a schedule, the script compares eligible heads and skips those that
 need neither repair nor an update. It runs once per head and base commit pair.
