@@ -45,8 +45,8 @@ case "$*" in
         reviewDecision: null, latestOpinionatedReviews: {nodes: [], pageInfo: {hasNextPage: false}},
         mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewThreads: {nodes: []}, reviews: {nodes: []},
         headRepository: {nameWithOwner: "dev/tools"}, headRefName: "fix", headRefOid: ("a" * 40),
-        baseRefName: "main", baseRefOid: ("b" * 40),
-        baseRef: {target: {statusCheckRollup: {contexts: {pageInfo: {hasNextPage: (env.MORE_BASE == "1")}, nodes: [
+        baseRefName: "main",
+        baseRef: {name: "main", target: {oid: ("b" * 40), statusCheckRollup: {contexts: {pageInfo: {hasNextPage: (env.MORE_BASE == "1")}, nodes: [
           job("build"; "10"; "SUCCESS"), status("build"; "ERROR"),
           (job("build"; "11"; "FAILURE") | .checkSuite.workflowRun.workflow.id = "another"),
           (job("build"; "12"; "FAILURE") | .checkSuite.app.slug = "another"),

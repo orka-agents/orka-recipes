@@ -189,4 +189,27 @@ edit_pr '.reviewThreads.nodes[0].comments.nodes[0].lastEditedAt=null | .headRefO
 check "$no_writes" --resolve-threads
 edit_pr ".headRefOid=\"$after\" | .reviewThreads.nodes[0].comments.pageInfo.hasNextPage=true"
 check "$no_writes" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments |= (.pageInfo.hasNextPage=false | .nodes |= .[:1])'
+jq '.spec.workspace.mergeSHA=("c"*40)' "$fixture/task" >"$fixture/tmp"
+mv "$fixture/tmp" "$fixture/task"
+echo '{"summary":"Resolved a.go","deliberateEdits":[],"fixed":[{"thread":"T1","reason":"checked"}]}' >"$fixture/summary"
+check 'length == 1 and .[0].variables.id == "T" and (.[0].variables.body | startswith("Fixed in "))' --resolve-threads
+grep -q '^Resolved a.go$' "$fixture/out"
+cp "$fixture/summary" "$fixture/object"
+printf '```json\n%s\n```\n' "$(cat "$fixture/object")" >"$fixture/summary"
+check "$no_writes"
+grep -q '^Resolved a.go$' "$fixture/out"
+if ./shepherd.sh --wait --task run --resolve-threads >"$fixture/out" 2>"$fixture/log"; then exit 1; fi
+grep -q 'display only' "$fixture/log"
+[[ ! -s "$fixture/writes" ]] || exit 1
+for invalid in 'extra\n```json\n%s\n```' '```json\n%s\n```\nextra' '```json\n%s\n{}\n```' '```json\n%s' '```json\n[]\n```%s'; do
+  printf -- "$invalid\n" "$(cat "$fixture/object")" >"$fixture/summary"
+  if ./shepherd.sh --wait --task run >"$fixture/out" 2>"$fixture/log"; then exit 1; fi
+  grep -q 'invalid merge summary' "$fixture/log"
+done
+echo '{"fixed":[{"thread":"T1"}]}' >"$fixture/summary"
+: >"$fixture/writes"
+if ./shepherd.sh --wait --task run --resolve-threads >"$fixture/out" 2>"$fixture/log"; then exit 1; fi
+grep -q "invalid merge summary" "$fixture/log"
+[[ ! -s "$fixture/writes" ]]
 echo "Bot review dialogue passed"

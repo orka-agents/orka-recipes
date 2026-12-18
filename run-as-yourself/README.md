@@ -94,14 +94,20 @@ only if the branch hasn't moved since the run started.
 
 ## Which Orka
 
-The recipe installs the latest release, **Orka 0.4.0**, from the Helm chart.
-Everything it uses is in that release: the built-in agent runtimes and provider
+The recipe installs **Orka 0.4.0** from the Helm chart. The default run uses
+that release's built-in agent runtimes and provider
 proxy, the four workspace credential roles, commit author, message and SSH
 signing fields, `expectedRemoteSHA` for pushing onto an existing branch, and
-`RepositoryMonitor` repairs of fork pull requests and bot review threads. `main`
-adds things this recipe doesn't need, such as rotating a credential while a
-Task is running ([#1744](https://github.com/orka-agents/orka/pull/1744)). To try
-`main`, clone `github.com/orka-agents/orka` and pass
+`RepositoryMonitor` repairs of fork pull requests and bot review threads.
+
+Two optional flags need newer Orka components. Use matching Task CRDs,
+controller, publisher and runtime images with support for
+[base merges](https://github.com/orka-agents/orka/issues/1806) for
+`--update-branch` or [publication comments](https://github.com/orka-agents/orka/issues/1765)
+for `--review-brief`. Installing the API fields alone is insufficient.
+The script checks that the API server preserves the requested fields before
+submitting the Task. Orka checks publisher support before the prompt.
+To try a development build, clone `github.com/orka-agents/orka` and pass
 `--orka-chart <checkout>/manifest_staging/charts/orka` to `setup.sh`. Orka's
 [installation guide](https://orka-agents.github.io/orka/docs/installation)
 covers the chart's other settings.
@@ -288,6 +294,41 @@ summary is model output from reading bot comments and code, so a comment
 crafted to steer the agent can steer it too: read it before you rely on
 `--comment`.
 
+### Keep a review brief up to date
+
+Run a separate review pass to give reviewers one comment that follows the
+pull request as its head changes.
+
+```bash
+./shepherd.sh --review-brief --wait https://github.com/<owner>/<repo>/pull/<number>
+```
+
+The `pr-shepherd-brief` Agent uses [its own playbook](playbook-brief.md) and
+the changed-line sample from [self-review](#review-your-own-changes). It makes
+no fixes or backups. The publisher uses the Secret's Forge role to post the
+entire Task result, redacted and bounded to 8,192 bytes. Treat the result as
+public model output, especially with `--ci-text`. The Secret must have comment
+access to the base repository, including for a pull request from a fork.
+
+To publish the comment Orka requires a write Task. The only path on its
+allowlist is inside `.github/workflows/`, which the same Task explicitly denies.
+Any file change therefore fails publication. With `--wait`, look for
+`NoChange` and a comment receipt of `Posted`, `Updated` or `Unchanged`.
+The script reports a missing or unsuccessful receipt as a failure.
+
+Repeat on a new head, or use `--force` to refresh the current one. The same
+login, repository and pull request select the same Orka Session in this
+namespace. Keep that Session so the publisher can update the existing
+comment. The brief leaves the branch untouched, so no published commit pins
+the Session to an old head. Each run reviews the current checkout without
+appending its prompt or result to the transcript.
+
+Briefs have their own run history. `--mine --review-brief`, including on a
+schedule, reviews **every new unapproved head**, even when CI passes or the
+shepherd just pushed a fix. This can cost more than the usual schedule.
+Run repairs and thread replies separately. A brief cannot be combined with
+`--comment`, `--shadow`, `--update-branch` or a labelled monitor.
+
 Without `--wait`, follow a run with `kubectl -n orka-system get task <name> -w`
 or `./shepherd.sh --wait --task <name>`. `--dry-run` prints the objects instead
 of creating them.
@@ -429,25 +470,62 @@ in an upstream organization's repository too. A bot GitHub App on a fork pull
 request can't: it would need to be installed on the upstream repository. That
 is why this runs as you, from your `gh` login.
 
+### Bring your branch up to date
+
+```bash
+./shepherd.sh --update-branch --wait https://github.com/<your-login>/<repo>/pull/<number>
+```
+
+Use this for a branch in your own base repository. The script skips forks
+and organization repositories with this flag. It compares the current base
+branch tip with the head, even when GitHub still reports a clean pull request
+against an older base. If the head is behind, it creates `backup/<branch>-<short sha>` and reads the ref back. A failed backup
+or one pointing anywhere else stops the run. The script checks the head,
+base and approvals before the backup and again before Task submission.
+
+The Task pins the head as `expectedRemoteSHA` and the base as `mergeSHA`
+with `prBaseBranch`. The publisher prepares the merge. The agent sees the
+merged files, resolves conflicts it can verify, and reports its deliberate
+edits to cleanly merged paths. Orka checks the result, refuses unresolved
+conflicts and pushes a two-parent commit only if the branch still points
+at the original head. The original head is the first parent. If the base
+advances after submission, the publisher can still merge the pinned commit
+while it remains reachable from that branch. Check the delivery, current
+base and CI before merging the pull request.
+
+The merge result must be one JSON object. If a model wraps that object in
+a single `json` code block, `--wait` can display the summary locally. It
+cannot use that block to post comments, reply to reviews or resolve threads.
+Always check the reported delivery before retrying a write.
+
+An up-to-date branch gets the ordinary shepherd pass. With `--mine`, including
+on a schedule, the script compares eligible heads and skips those that
+need neither repair nor an update. It runs once per head and base commit pair.
+A new base can trigger an update even if the shepherd wrote the current head
+or a repair already finished on it. An active repair must finish first.
+The [approval](#pull-requests-that-need-you) and [repeat](#automated-commits)
+guards still apply. Use a one-off `--force` to retry the same merge.
+
+Run `bash tests/publication.sh` to exercise branch updates and review briefs offline.
+
 ### Conflicts
 
-Orka's publisher pushes one commit on top of the head commit, with a single
-parent and only if the branch is still at that commit. It can't publish a merge
-commit, so a run can't merge the base into your branch. When the pull request
-conflicts with its base, `shepherd.sh` therefore:
+Without `--update-branch` the ordinary shepherd publishes a single-parent
+commit. When the pull request conflicts with its base, `shepherd.sh`
+helps you merge by hand.
 
-1. if the head repository is your own (your fork, for a fork pull request),
-   pushes a backup branch, `backup/<branch>-<short sha>`, at the head commit
+1. If the head repository is your own (your fork, for a fork pull request),
+   it pushes a backup branch, `backup/<branch>-<short sha>`, at the head commit
    there, with your sign-in (your `gh` login, or the stored token in the
    `--mine` CronJob), and reads it back to check it points at that commit. It
    only creates a branch; an existing one that points elsewhere is left alone.
    If the backup fails, the run goes ahead without one, and says so. In a
    repository you don't own, such as an organization's, it makes no backup
    branch, so it doesn't add branches or start push workflows there; the run
-   doesn't rewrite the branch either way;
-2. lists the files that both the pull request and its base changed since they
-   parted, from GitHub's compare API: the conflicts are among them;
-3. passes both, with the commands to merge by hand, to the agent. The agent
+   doesn't rewrite the branch either way.
+2. It uses GitHub's compare API to list the files that both the pull request
+   and its base changed since they parted. The conflicts are among them.
+3. It passes both, with the commands to merge by hand, to the agent. The agent
    fixes what it can on the head commit (CI, review threads), and the summary's
    **Branch** line names the backup branch, the files and the commands:
 
@@ -464,7 +542,7 @@ with `git push origin --delete backup/<branch>-<short sha>`.
 
 ### Pull requests from a fork
 
-Nothing changes on your side. The Task clones your fork at the head commit and
+The default Task clones your fork at the head commit and
 pushes to the fork's branch; the base stays upstream, and upstream CI runs on
 the new commit as on any push. A first-time contributor's workflow runs may
 still wait for a maintainer's approval.
@@ -494,12 +572,13 @@ skips the others without spending model tokens, with one line each:
 
 Checks that are still running don't hold a head back while none has failed; a
 later run picks the head up if one fails. A branch that is only behind its base
-doesn't count, because a run can't update it. Threads from people don't count
+counts with [`--update-branch`](#bring-your-branch-up-to-date). Threads from people don't count
 either, because the agent works only on bot feedback. When GitHub hasn't yet
 worked out whether a branch conflicts, `--mine` asks once more a few seconds
-later, and otherwise leaves the head for the next run. A head is shepherded once: when you push a new
-commit, the next run picks it up, and a commit the shepherd pushed itself is
-not shepherded again, so the agent can't loop on its own work. It needs no label and no rights on
+later, and otherwise leaves the head for the next run. Ordinary repairs run
+once per head and skip commits the shepherd pushed itself. Branch updates
+also track the base commit. Review briefs have separate history.
+The script needs no label and no rights on
 the repository beyond your own pull requests, so it works as an outside
 contributor whose branches live on a fork.
 
@@ -639,13 +718,14 @@ Commit statuses read for the monitor), and store it with
   and no-reply address (`<id>+<login>@users.noreply.github.com`), so GitHub
   links the commit to your account. `--commit-as 'Name <email>'` picks another
   identity, and `--commit-as orka` keeps Orka's `Orka Publisher`.
-- The summary comment, when you pass `--comment`.
+- The summary comment with `--comment` or the updated review brief with
+  `--review-brief`.
 - With `--resolve-threads`, replies on fixed threads and, on a later pass,
   resolutions after bot acceptance or a day of silence.
 - With `--reply-declines`, replies on declined suggestions, including linked
   pull request comments for reviews without threads.
-- A `backup/<branch>-<short sha>` branch in your own head repository when the
-  pull request conflicts with its base.
+- A `backup/<branch>-<short sha>` branch in your own head repository for a
+  conflict or an automatic branch update.
 - With `--mine`, the same pushes for each of your pull requests.
 - With the monitor: repair commits, update-branch merge commits and replies on
   review threads.
@@ -906,8 +986,9 @@ on a schedule, to mark the commit with `Orka-Shepherd: automated`. It can
 sit alongside `--signoff`. The marker is optional and independent of the
 repeat check.
 
-The shepherd leaves its own head commits alone, even with `--force`. If you
-push a new commit and a check still fails, the script looks at earlier Tasks
+Ordinary repairs skip the shepherd's own head commits, even with `--force`.
+A review brief can still run, and `--update-branch` can merge a newer base.
+If a check still fails, the script looks at earlier Tasks
 for this pull request in the same namespace. When one published a verified
 commit with that check failing, the script skips the whole write Task and
 leaves the next fix to you. A read-only `--shadow` run is still available.
@@ -984,18 +1065,16 @@ for that.
 - **Only what your token allows.** It can't push to branches you can't push to,
   add labels where you lack triage rights, or re-run CI. Nothing in Orka re-runs
   CI either; a flaky job is reported for you to re-run.
-- **No merging or rebasing in a one-off run.** Orka's publisher pushes one
-  single-parent commit on top of the head commit, so it can't publish a merge.
-  A conflicting branch gets a backup branch and the merge commands in the
-  summary (see [Conflicts](#conflicts)); a branch that is only behind gets the
-  commands. The labelled monitor's update-branch merge and rebase don't make a
-  backup branch.
+- **No rebasing in a one-off run.** [Automatic updates](#bring-your-branch-up-to-date)
+  require a verified backup and a same-repository branch in your own repository.
+  Use the [manual steps](#conflicts) elsewhere. The labelled monitor's
+  update-branch merge and rebase don't make a backup branch.
 - **A snapshot, not live GitHub.** The agent sees the pull request as
   `shepherd.sh` read it when it created the Task. By default that includes
   annotation locations and excludes annotation messages and logs. See
   [CI evidence](#ci-evidence) before using `--ci-text` to share them.
-- **One run per head.** `--mine` shepherds each head commit once. A run that
-  ended without fixing everything waits for the head to change. A one-off
+- **One run per head.** Ordinary `--mine` repairs wait for a new head before
+  trying again. Branch updates also run when the base advances. A one-off
   `--force` can retry a run subject to the [approval](#pull-requests-that-need-you)
   and [repeat](#automated-commits) checks.
 - **The monitor works by label.** It has no "authored by me" filter, so you need
@@ -1022,7 +1101,7 @@ App installation tokens per publisher operation.
 | The GitHub sign-in code expired or was denied | Run `./setup.sh --only-token` again for a new code. |
 | "organization has enabled OAuth App access restrictions", or SAML, or clones and pushes fail in an organization's repository after an OAuth sign-in | The organization restricts OAuth apps or requires single sign-on. See [Organizations that restrict OAuth apps](#organizations-that-restrict-oauth-apps). |
 | `--resolve-threads` leaves a thread open | After a reply, repeat with `--wait --task <name>` after bot acceptance or a day of silence. Check the script's output for skipped threads. |
-| "could not make the backup branch" | Your sign-in can't create branches in the head repository. The run goes ahead without a backup; make one yourself before you merge. |
+| "could not make the backup branch" | Check your branch creation permissions. `--update-branch` stops without a verified backup. The ordinary pass continues with manual merge instructions. |
 | Clones and pushes fail after working before | The OAuth token was revoked or pushed out by newer ones (10 per user, app and scope); sign in again with `./setup.sh --only-token`. |
 | `model-relay` Pod not Ready, or models answer 401 or 502 | `kubectl -n orka-system logs deploy/model-relay`. Check that the endpoint is reachable from the cluster and that the key Secret named with `--model-key-secret` holds the right key. |
 | Vekil Pod never Ready | The sign-in isn't finished, or the account has no Copilot plan. |
@@ -1060,6 +1139,7 @@ revoke the tokens as above.
 | [`shepherd.sh`](shepherd.sh) | One run for a pull request, all of yours with `--mine`, or a schedule |
 | [`playbook.md`](playbook.md) | The agent's instructions |
 | [`playbook-shadow.md`](playbook-shadow.md) | The instructions for `--shadow`: review and plan, change nothing |
+| [`playbook-brief.md`](playbook-brief.md) | The public review pass for `--review-brief` |
 | [`manifests/vekil.yaml`](manifests/vekil.yaml) | Vekil Deployment, Service, volume and ingress policy |
 | [`manifests/model-relay.yaml`](manifests/model-relay.yaml) | The relay for `--model-endpoint`: Deployment, Service and ingress policy |
 | [`manifests/model-relay.conf.template`](manifests/model-relay.conf.template) | The relay's nginx configuration |
