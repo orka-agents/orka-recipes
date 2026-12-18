@@ -490,9 +490,12 @@ def action_job($repo):
 def ci_lines:
   gsub("\r\n?|[\\x{85}\\p{Zl}\\p{Zp}]"; "\n") | split("\n")
   | map(gsub("\u001b\\[[0-9;]*m|[\\p{Cc}\\p{Cf}]"; "")
-      | sub("(?i)(?:authorization|password|secret|token|api[_-]?key)[\\x22\\x27]?\\s*[:=].*|(?:bearer|authorization|password|secret|api[_-]?key)\\s+\\S+.*|token\\s+[a-z0-9_./+-]{6,}.*|private key.*"; "[redacted]")
-      | gsub("(?i)(?:gh[pousr]_|github[_]pat_)[a-z0-9_-]+|[a-f0-9]{32,}"; "[redacted]")
-      | gsub("(?<![a-zA-Z0-9_+-])(?=[a-zA-Z0-9_+-]*[0-9])[a-zA-Z0-9_+-]{32,}=*"; "[redacted]"));
+      | sub("(?i)(?:authorization|password|secret|api[_-]?key|private key|bearer\\s|token(?=[ :=])(?! +[)};,\\]](?: |$))).*"; "[redacted]")
+      | gsub("(?i)(?:gh[pousr]_|github[_]pat_)[a-z0-9_-]*"; "[redacted]")
+      | gsub("(?<span>[a-zA-Z0-9+/=_-]{32,})";
+          .span | if test("^(?:Test|Benchmark|Fuzz|Example)[A-Z][a-zA-Z0-9_]*$") or
+            test("^/home/runner/work/(?:[a-zA-Z0-9_-]{1,31}/)*[a-zA-Z0-9_-]{0,31}$")
+          then . else "[redacted]" end));
 JQ
 )"
 

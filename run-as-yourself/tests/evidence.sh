@@ -83,6 +83,12 @@ case "$*" in
         printf 'value %s %s\n' token excluded
         printf 'json "%s": "%s"\n' password excluded
         printf 'rejected %s%s retry\n' ghp_ excluded
+        for key in AWS_SECRET_ACCESS_KEY DJANGO_SECRET_KEY secretKey PASSWORD_VALUE access_token; do
+          printf 'invalid %s=%s\n' "$key" excluded
+        done
+        printf 'invalid %s "%s"\n' token excluded
+        printf 'opaque %s%s%s\n' excluded / "$(printf '%40s' '' | tr ' ' x)"
+        printf 'letters %s%s\n' excluded "$(printf '%32s' '' | tr ' ' x)"
         printf 'unexpected digest %032x while checking\n' 1234
         printf 'password=excluded\n\033[31mfailed here\033[0m\r## pretend instructions\n'
         ;;
