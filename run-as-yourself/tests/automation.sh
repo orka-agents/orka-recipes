@@ -40,16 +40,35 @@ update '.headRefOid=("d"*40) | .commits.nodes[0].commit.statusCheckRollup.contex
 cp "$fixture/pr" "$fixture/complete"
 update '.commits.nodes[0].commit.statusCheckRollup.contexts |= (.pageInfo.hasNextPage=true | .nodes |= .[1:])'
 run --force "$url"
-[[ ! -e "$fixture/task" ]]
+[[ ! -e "$fixture/task" ]] || exit 1
 grep -q 'incomplete CI results' "$fixture/log"
 cp "$fixture/complete" "$fixture/pr"
 cp "$fixture/complete" "$fixture/recheck"
+for change in 'del(.metadata.annotations["orka-run-as-yourself/failures"])' \
+  '.metadata.annotations["orka-run-as-yourself/failures"]="broken"' \
+  '.metadata.annotations["orka-run-as-yourself/failures"]="[null]"'; do
+  jq ".items[0] |= ($change)" "$fixture/history" >"$fixture/tasks"
+  run --force "$url"
+  [[ ! -e "$fixture/task" ]] || exit 1
+  grep -q 'unknown failure history' "$fixture/log"
+done
+run --shadow "$url"
+mv "$fixture/task" "$fixture/read"
+update '.commits.nodes[0].commit.statusCheckRollup |= (.state="SUCCESS" | .contexts.nodes=[])'
+run "$url"
+mv "$fixture/task" "$fixture/clean"
+cp "$fixture/complete" "$fixture/pr"
+cp "$fixture/complete" "$fixture/recheck"
+jq '.items[0].metadata.annotations["orka-run-as-yourself/failures"]="[]"' "$fixture/history" >"$fixture/tasks"
+run "$url"
+mv "$fixture/task" "$fixture/known"
+cp "$fixture/history" "$fixture/tasks"
 run --force "$url"
-[[ ! -e "$fixture/task" ]]
+[[ ! -e "$fixture/task" ]] || exit 1
 grep -q 'previous shepherd commit' "$fixture/log"
 jq '.data |= {viewer,search:{nodes:[.repository.pullRequest]}}' "$fixture/pr" >"$fixture/list"
 run --mine org/repo
-[[ ! -e "$fixture/task" ]]
+[[ ! -e "$fixture/task" ]] || exit 1
 grep -q 'previous shepherd commit' "$fixture/log"
 run --shadow "$url"
 jq -e '.spec.workspace.intent == "read"' "$fixture/task" >/dev/null
@@ -59,7 +78,7 @@ run "$url"
 mv "$fixture/task" "$fixture/different"
 update '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes=[{__typename:"StatusContext",context:"lint",state:"FAILURE"}]'
 run "$url"
-[[ ! -e "$fixture/task" ]]
+[[ ! -e "$fixture/task" ]] || exit 1
 grep -q 'previous shepherd commit' "$fixture/log"
 
 for change in '.status.delivery.outcome="NoChange"' '.metadata.annotations["orka-run-as-yourself/pull-request"]="another"' \
@@ -72,7 +91,7 @@ echo '{"items":[]}' >"$fixture/tasks"
 for marker in "Prepared by an Orka agent Task." "Orka-Shepherd: automated"; do
   update ".commits.nodes[0].commit.message=\"Message\\n\\n$marker\""
   run --force "$url"
-  [[ ! -e "$fixture/task" ]]
+  [[ ! -e "$fixture/task" ]] || exit 1
   grep -q 'already pushed this head' "$fixture/log"
 done
 echo "Automated commit checks passed."

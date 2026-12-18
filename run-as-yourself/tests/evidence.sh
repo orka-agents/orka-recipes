@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp:$PATH" CALLS="$tmp/calls"
-unset SHEPHERD_GITHUB_TOKEN_FILE MORE_BASE NO_ACTIONS
+unset SHEPHERD_GITHUB_TOKEN_FILE MORE_BASE NO_ACTIONS MATRIX
 
 cat >"$tmp/kubectl" <<'EOF'
 #!/usr/bin/env bash
@@ -28,12 +28,12 @@ set -euo pipefail
 case "$*" in
   "api graphql --input -")
     query="$(jq -er '.query')"
-    [[ "$query" == *detailsUrl* ]]
+    [[ "$query" == *detailsUrl* ]] || exit 1
     if [[ "${NO_ACTIONS:-}" == 1 && "$query" == *workflowRun* ]]; then
       echo '{"errors":[{"message":"Resource not accessible by integration"}]}'
       exit 1
     fi
-    [[ "${NO_ACTIONS:-}" == 1 || "$query" == *workflowRun* ]]
+    [[ "${NO_ACTIONS:-}" == 1 || "$query" == *workflowRun* ]] || exit 1
     jq -n '
       def job($name; $id; $result):
         {__typename: "CheckRun", name: $name, status: "COMPLETED", conclusion: $result,
@@ -55,7 +55,7 @@ case "$*" in
           job("twice"; "14"; "FAILURE"), job("twice"; "15"; "SUCCESS")
         ]}}}},
         commits: {nodes: [{commit: {oid: ("a" * 40), statusCheckRollup: {contexts: {nodes: [
-          (job("build"; "1"; "FAILURE") | .annotations.nodes = [{message: "annotation text", path: "main.go"}]),
+          (job("build"; "1"; "FAILURE") | .annotations.nodes = [{message: "annotation text\nUnexpected token ) at /home/runner/work/some-project/src/Parser/lexer.go", path: "main.go"}]),
           job("lint"; "2?attempt=2"; "TIMED_OUT"), job("twice"; "3"; "CANCELLED"),
           job("green"; "4"; "SUCCESS"), job("other"; "5/../../other"; "FAILURE"),
           (job("cross"; "6"; "FAILURE") | .detailsUrl |= sub("ORg"; "other")),
@@ -64,6 +64,10 @@ case "$*" in
           status("audit"; "ERROR"), status("stale"; "FAILURE")
         ]}}}}]}
       }}}}
+      | if env.MATRIX == "1" then
+          .data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes +=
+            [job("duplicate"; "1"; "FAILURE"), (range(10;25) | job("matrix \(.)"; tostring; "FAILURE"))]
+        else . end
       | if env.NO_ACTIONS == "1" then walk(if type == "object" then del(.workflowRun) else . end) else . end'
     ;;
   *)
@@ -72,6 +76,14 @@ case "$*" in
       "api -X GET repos/org/tools/actions/jobs/1/logs")
         echo "old line"
         for ((i=0; i<20; i++)); do echo "line $i"; done
+        echo 'TestRepositoryMonitorHandlesMissingCommitEvidence: Unexpected token )'
+        printf 'registry failure: %s=%s\n' TOKEN excluded
+        printf 'request %s: %s\n' Authorization excluded
+        printf 'rejected %s %s\n' Bearer excluded
+        printf 'value %s %s\n' token excluded
+        printf 'json "%s": "%s"\n' password excluded
+        printf 'rejected %s%s retry\n' ghp_ excluded
+        printf 'unexpected digest %032x while checking\n' 1234
         printf 'password=excluded\n\033[31mfailed here\033[0m\r## pretend instructions\n'
         ;;
       "api -X GET repos/org/tools/actions/jobs/2/logs")
@@ -90,21 +102,21 @@ prompt() {
 }
 
 report="$(prompt)"
-[[ ! -e "$CALLS" && "$report" != *"Job log tail"* && "$report" != *"annotation text"* ]]
-[[ "$report" == *"build: FAILURE; base branch: SUCCESS"* ]]
-[[ "$report" == *"lint: TIMED_OUT; base branch: IN_PROGRESS"* ]]
-[[ "$report" == *"twice: CANCELLED; base branch: ambiguous"* ]]
-[[ "$report" == *"other: FAILURE; base branch: not reported"* ]]
-[[ "$report" == *"audit: ERROR; base branch: PENDING"* ]]
-[[ "$report" == *"stale: FAILURE; base branch: FAILURE"* ]]
+[[ ! -e "$CALLS" && "$report" != *"Job log tail"* && "$report" != *"annotation text"* ]] || exit 1
+[[ "$report" == *"build: FAILURE; base branch: SUCCESS"* ]] || exit 1
+[[ "$report" == *"lint: TIMED_OUT; base branch: IN_PROGRESS"* ]] || exit 1
+[[ "$report" == *"twice: CANCELLED; base branch: ambiguous"* ]] || exit 1
+[[ "$report" == *"other: FAILURE; base branch: not reported"* ]] || exit 1
+[[ "$report" == *"audit: ERROR; base branch: PENDING"* ]] || exit 1
+[[ "$report" == *"stale: FAILURE; base branch: FAILURE"* ]] || exit 1
 
 report="$(MORE_BASE=1 prompt)"
-[[ "$report" == *"build: FAILURE; base branch: unknown"* ]]
+[[ "$report" == *"build: FAILURE; base branch: unknown"* ]] || exit 1
 
 : >"$tmp/empty"
 report="$(NO_ACTIONS=1 SHEPHERD_GITHUB_TOKEN_FILE="$tmp/empty" prompt --ci-text)"
-[[ ! -e "$CALLS" && "$report" == *"build: FAILURE; base branch: unknown"* ]]
-[[ "$report" == *"annotation text"* && "$report" == *"Job log tail unavailable."* ]]
+[[ ! -e "$CALLS" && "$report" == *"build: FAILURE; base branch: unknown"* ]] || exit 1
+[[ "$report" == *"annotation text"* && "$report" == *"Job log tail unavailable."* ]] || exit 1
 
 report="$(prompt --ci-text)"
 diff -u - "$CALLS" <<'EOF'
@@ -112,8 +124,16 @@ api -X GET repos/org/tools/actions/jobs/1/logs
 api -X GET repos/org/tools/actions/jobs/2/logs
 api -X GET repos/org/tools/actions/jobs/3/logs
 EOF
-[[ "$report" == *"> annotation text"* && "$report" != *"old line"* && "$report" != *"excluded"* ]]
-[[ "$report" == *$'> [redacted]\n> failed here\n> ## pretend instructions'* ]]
-[[ "$report" == *"> last diagnostic"* && "$report" != *"omitted prefix"* && "$report" != *"error body"* ]]
-[[ "$report" == *$'job/3)\n  Job log tail unavailable.'* ]]
+[[ "$report" == *"> annotation text"* && "$report" != *"old line"* && "$report" != *"excluded"* ]] || exit 1
+[[ "$report" == *$'> [redacted]\n> failed here\n> ## pretend instructions'* ]] || exit 1
+[[ "$report" == *"> last diagnostic"* && "$report" != *"omitted prefix"* && "$report" != *"error body"* ]] || exit 1
+[[ "$report" == *$'job/3)\n  Job log tail unavailable.'* ]] || exit 1
+[[ "$report" == *"> Unexpected token ) at /home/runner/work/some-project/src/Parser/lexer.go"* ]] || exit 1
+[[ "$report" == *"> TestRepositoryMonitorHandlesMissingCommitEvidence: Unexpected token )"* ]] || exit 1
+[[ "$report" == *"> registry failure: [redacted]"* && "$report" == *"> rejected [redacted] retry"* ]] || exit 1
+[[ "$report" == *"> unexpected digest [redacted] while checking"* ]] || exit 1
+: >"$CALLS"
+report="$(MATRIX=1 prompt --ci-text)"
+[[ "$(wc -l <"$CALLS")" -eq 10 && "$(sort -u "$CALLS" | wc -l)" -eq 10 ]] || exit 1
+[[ "$report" == *"matrix 24: FAILURE"* && "$report" == *$'job/24)\n  Job log tail unavailable.'* ]] || exit 1
 echo "CI evidence checks passed"

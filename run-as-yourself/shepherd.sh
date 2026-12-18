@@ -108,8 +108,8 @@ Options:
                             One-off runs default to every bot; the schedule
                             defaults to none
   --ci-text                 include check annotation messages and, with your
-                            local gh login, failing Actions job log tails in
-                            the prompt. Only use with CI output safe to share
+                            local gh login, log tails for up to ten failing
+                            Actions jobs. Use only with CI output safe to share
   --self-review             also review changed lines against repository guidance
                             and fix only verified, local, low-risk issues
                             (one pull request or --mine; plan only with --shadow)
@@ -490,8 +490,9 @@ def action_job($repo):
 def ci_lines:
   gsub("\r\n?|[\\x{85}\\p{Zl}\\p{Zp}]"; "\n") | split("\n")
   | map(gsub("\u001b\\[[0-9;]*m|[\\p{Cc}\\p{Cf}]"; "")
-      | if test("(?i)authorization|bearer |password|secret|token[ :=]|api[_-]?key|private key|gh[pousr]_|github_pat_|[a-z0-9+/=_-]{32,}")
-        then "[redacted]" else . end);
+      | sub("(?i)(?:authorization|password|secret|token|api[_-]?key)[\\x22\\x27]?\\s*[:=].*|(?:bearer|authorization|password|secret|api[_-]?key)\\s+\\S+.*|token\\s+[a-z0-9_./+-]{6,}.*|private key.*"; "[redacted]")
+      | gsub("(?i)(?:gh[pousr]_|github[_]pat_)[a-z0-9_-]+|[a-f0-9]{32,}"; "[redacted]")
+      | gsub("(?<![a-zA-Z0-9_+-])(?=[a-zA-Z0-9_+-]*[0-9])[a-zA-Z0-9_+-]{32,}=*"; "[redacted]"));
 JQ
 )"
 
@@ -508,7 +509,7 @@ job_logs() {
   done < <(jq -r "$ci_defs"'
     .data.repository as $r
     | [$r.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
-       | select(failed) | action_job($r.nameWithOwner) // empty] | unique[]' <<<"$1")
+       | select(failed) | action_job($r.nameWithOwner) // empty] | unique | .[:10][]' <<<"$1")
 }
 
 # shellcheck disable=SC2016 # a jq program, not shell expansions
@@ -546,9 +547,14 @@ def bot_threads($me): .reviewThreads.nodes | map(select((.isResolved | not) and 
 def thread_targets:
   .data as $d | $d.repository.pullRequest | bot_threads($d.viewer.login) | .[0:30]
   | map({id, updatedAt: (.comments.nodes[0] | .id + ":" + (.lastEditedAt // ""))});
+def all_clear:
+  gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
+  | test("^(?:lgtm|no (?:actionable )?(?:comments|issues|findings)(?: (?:were )?(?:found|generated)(?: in the (?:recent review|reviewed changes))?)?"
+      + "|copilot reviewed [0-9]+(?: out of [0-9]+)? changed files? in this pull request and generated no comments"
+      + "|(?:\\*\\*)?actionable comments posted: 0(?:\\*\\*)?)[.!]?$"; "i");
 def bot_reviews: .headRefOid as $head
-  | [.reviews.nodes[]? | select(isbot and .commit.oid == $head and (.state | IN("COMMENTED", "CHANGES_REQUESTED"))
-      and ((.body // "") | test("\\S") and (test("^\\s*(no (actionable )?(comments|issues|findings)( found)?|lgtm)[.!]?\\s*$"; "i") | not)))] | .[-10:];
+  | [.reviews.nodes[]? | select(isbot and .commit.oid == $head and (.state | IN("COMMENTED", "CHANGES_REQUESTED", "APPROVED"))
+      and ((.body // "") | test("\\S") and (all_clear | not)))] | .[-10:];
 def shepherd_prompt($review):
   .data as $d | $d.repository.pullRequest as $pr | ($d.viewer.login) as $me
   | ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // []) as $checks
@@ -944,17 +950,28 @@ create_task() {
     existing="$(kc -n "$namespace" get tasks \
       -l "orka-run-as-yourself/repo=$repo_label,orka-run-as-yourself/pr-number=$number" -o json |
       jq -er --arg sha "$sha" --arg url "$pr_url" --arg mode "$mode_name" --argjson failures "$failures" '
+        def previous_failures:
+          try (.metadata.annotations["orka-run-as-yourself/failures"] | fromjson
+            | if type == "array" and all(.[]; type == "array" and length == 4
+                and (.[0] | IN("CheckRun", "StatusContext")) and (.[1] | type == "string")
+                and all(.[2:][]; . == null or type == "string")) then . else null end)
+          catch null;
         def repeated:
-          .status.delivery.outcome == "VerifiedExact" and
-          any((.metadata.annotations["orka-run-as-yourself/failures"] // "[]" | fromjson)[]; . as $past
+          any(.[]; . as $past
             | any($failures[]; .[:3] == $past[:3] and (.[3] == null or $past[3] == null or .[3] == $past[3])));
         [.items[]
           | select((.metadata.annotations["orka-run-as-yourself/pull-request"] // "" | ascii_downcase) == ($url | ascii_downcase))
           | select((.metadata.labels["orka-run-as-yourself/mode"] // "live") == $mode)]
-        | if $mode == "live" and any(.[]; repeated) then "repeat"
+        | [.[] | select(.status.delivery.outcome == "VerifiedExact") | previous_failures] as $prior
+        | if $mode == "live" and ($failures | length) > 0 and any($prior[]; . == null) then "unknown"
+          elif $mode == "live" and any($prior[]; . != null and repeated) then "repeat"
           else [.[] | select(.metadata.labels["orka-run-as-yourself/head-sha"] == $sha
               or (.status.delivery.outcome == "VerifiedExact" and .status.delivery.verifiedRemoteSHA == $sha))
             | "\(.metadata.name) \(.status.phase // "Pending")"] | first // "" end')"
+    if [[ "$existing" == unknown ]]; then
+      log "skip #$number: a previous verified shepherd commit has unknown failure history"
+      return 0
+    fi
     if [[ "$existing" == repeat ]]; then
       log "skip #$number: a previous shepherd commit already ran with this check failing"
       return 0
@@ -1413,7 +1430,7 @@ thread_action() {
       elif $reply == null then "reply"
       elif $resolve == 0 then "already replied"
       elif $c[-1] == $reply and (now - ($reply.createdAt | fromdateiso8601)) >= 86400 then "resolve"
-      elif $c[-2] == $reply and $c[-1].author == $c[0].author and $c[-1].createdAt > $reply.createdAt
+      elif $c[-2] == $reply and $c[-1].author == $c[0].author
         and ($c[-1].body | test("^\\s*(accepted|resolved|fixed|lgtm|looks good to me)[.!]?\\s*$"; "i")) then "resolve"
       else "waiting for bot acceptance or a day of silence" end'
 }

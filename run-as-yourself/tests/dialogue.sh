@@ -38,7 +38,7 @@ cat >"$fixture/gh" <<'EOF'
 set -eu
 [[ "$*" == "pr comment "* ]] && { cat >/dev/null; echo '{}' >>"$fixture/writes"; exit; }
 [[ "$*" == *"/compare/"* ]] && { echo '{"files":[{"filename":"a.go"}]}'; exit; }
-[[ "$*" == "api graphql --input -" ]]
+[[ "$*" == "api graphql --input -" ]] || exit 1
 query="$(cat)"
 case "$(jq -r .query <<<"$query")" in
   mutation*)
@@ -70,6 +70,23 @@ edit_pr() {
 ./shepherd.sh --dry-run --mine me/repo --bot another | jq -se 'all(.[]; .kind!="Task")' >/dev/null
 edit_pr '.reviews.nodes[0].body="No actionable comments."'
 ./shepherd.sh --dry-run --mine me/repo | jq -se 'all(.[]; .kind!="Task")' >/dev/null
+for clear in 'Copilot reviewed 3 out of 3 changed files in this pull request and generated no comments.' \
+  '**Actionable comments posted: 0**' 'No actionable comments were generated in the recent review.' \
+  'No actionable issues were found in the reviewed changes.' 'LGTM!'; do
+  edit_pr ".reviews.nodes[0].body=\"$clear\""
+  ./shepherd.sh --dry-run --mine me/repo | jq -se 'all(.[]; .kind!="Task")' >/dev/null
+done
+edit_pr '.reviews.nodes[0].body="**Actionable comments posted: 0**\nConsider bounding the retries"'
+./shepherd.sh --dry-run --mine me/repo | jq -se 'any(.[]; .kind=="Task" and (.spec.prompt | contains("Consider bounding")))' >/dev/null
+edit_pr '.reviews.nodes[0].state="APPROVED" | .latestOpinionatedReviews.nodes=[{state:"APPROVED"}]'
+for args in "$url" "--mine me/repo"; do
+  read -r -a target <<<"$args"
+  ./shepherd.sh --dry-run --shadow "${target[@]}" | jq -se 'any(.[]; .kind=="Task" and (.spec.prompt |
+    contains("helper (APPROVED)") and contains("Consider bounding")))' >/dev/null
+  if [[ "$args" == "$url" ]]; then target+=(--force); fi
+  ./shepherd.sh --dry-run "${target[@]}" | jq -se 'all(.[]; .kind!="Task")' >/dev/null
+done
+edit_pr '.reviews.nodes[0].state="COMMENTED" | .latestOpinionatedReviews.nodes=[]'
 edit_pr '.reviews.nodes[0].body="Consider this" | .reviews.nodes[0].commit.oid="old"'
 ./shepherd.sh --dry-run --mine me/repo | jq -se 'all(.[]; .kind!="Task")' >/dev/null
 edit_pr '.reviews.nodes[0].commit.oid=.headRefOid'
@@ -106,7 +123,7 @@ mv "$fixture/original" "$fixture/summary"
 mv "$fixture/task" "$fixture/live"
 jq '.spec.workspace.intent="read"' "$fixture/live" >"$fixture/task"
 if ./shepherd.sh --wait --task run --comment --reply-declines >"$fixture/out" 2>"$fixture/log"; then exit 1; fi
-[[ ! -s "$fixture/writes" ]]
+[[ ! -s "$fixture/writes" ]] || exit 1
 grep -q 'no writable checkout' "$fixture/log"
 mv "$fixture/live" "$fixture/task"
 edit_pr ".headRefOid=\"$after\""
@@ -147,6 +164,8 @@ edit_pr '.reviewThreads.nodes[0].comments.nodes+=[{author:{__typename:"Bot",logi
 check "$no_writes" --resolve-threads
 resolve='length == 1 and (.[0].query | contains("resolveReviewThread")) and .[0].variables.id == "T"'
 edit_pr '.reviewThreads.nodes[0].comments.nodes[-1].author.login="helper"'
+check "$resolve" --resolve-threads
+edit_pr '.reviewThreads.nodes[0].comments.nodes[-1].createdAt=.reviewThreads.nodes[0].comments.nodes[-2].createdAt'
 check "$resolve" --resolve-threads
 edit_pr '.reviewThreads.nodes[0].comments.nodes |= .[:1] + [{author:{__typename:"User",login:"person"}}] + .[1:]'
 check "$no_writes" --resolve-threads

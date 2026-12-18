@@ -358,8 +358,8 @@ workflow, and a commit status by its context. A missing or ambiguous match
 doesn't count as a pass. The report covers the first 100 checks on each side.
 If GitHub has more on the base, the result is unknown.
 
-To include annotation messages and the end of each failing GitHub Actions
-job's log, add `--ci-text`:
+To include annotation messages and log tails for up to ten distinct failing
+GitHub Actions jobs, add `--ci-text`:
 
 ```bash
 ./shepherd.sh --ci-text --wait https://github.com/<owner>/<repo>/pull/<number>
@@ -367,9 +367,11 @@ job's log, add `--ci-text`:
 
 One-off runs and local `--mine` read the logs with your `gh` login. The
 [download needs Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run).
-The report quotes up to 20 lines and 1,500 characters per job. If a log is
-unavailable, the run continues. The `--mine` CronJob has no local `gh` login,
-so `--ci-text` there adds only annotation messages.
+The script downloads at most ten logs per pull request and quotes up to 20
+lines and 1,500 characters per job. Other failing checks stay in the report
+without a log tail. If a log is unavailable, the run continues. The `--mine`
+CronJob has no local `gh` login, so `--ci-text` there adds only annotation
+messages.
 
 Use this only for CI output you can share. The script masks some common
 credential patterns, but it can miss secrets. The text goes into the Task
@@ -380,9 +382,10 @@ and to your model provider. It may also appear in the summary you post with
 
 The prompt numbers unresolved bot threads (T1, T2, ...) and bot review bodies
 on this head (R1, R2, ...). That lets the agent address a suggestion even when
-the bot put it only in the review body. It sees up to ten nonempty comments or
-requests for changes from the last 30 reviews. It skips short all-clear
-messages such as “No actionable comments.” `--bot` limits both lists.
+the bot put it only in the review body. It sees up to ten nonempty review bodies
+from the last 30 reviews. A bot can suggest changes in an approval. Read-only
+`--shadow` runs include those suggestions. The approval still blocks writes.
+The script skips short all-clear messages such as “No actionable comments.” `--bot` limits both lists.
 
 After a successful run, two optional flags use your local `gh` login and the
 `shepherd-threads` block in the summary. Both need `--wait`.
@@ -913,7 +916,8 @@ A repeat means the same status context, or the same check name and app
 with matching workflow IDs when both are available. A new job number
 doesn't make it a new failure. A different failure in the same check can
 also trigger this safeguard. The history across pushes lasts as long as
-the Tasks do. If GitHub reports a failure but returns more than 100 checks
+the Tasks do. If a verified Task has missing or unreadable check history,
+the script skips writes while checks fail. If GitHub reports a failure but returns more than 100 checks
 or no identifiable failure, the script skips the write. Dry runs don't
 query the cluster.
 
