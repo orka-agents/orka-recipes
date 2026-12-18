@@ -9,9 +9,13 @@ cat >"$fixture/gh" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 case "$*" in
-  "api graphql --input -") exec read-gh "$@" ;;
+  "api graphql --input -")
+    request="$(cat)"
+    query="$(jq -er .query <<<"$request")"
+    [[ "$query" == *'search('* || "$query" == *'baseRef { name target { ... on Commit { oid'* ]] || exit 1
+    exec read-gh "$@" <<<"$request" ;;
   "api -X GET repos/"*"/compare/"*)
-    [[ "$4" == *"/compare/$(jq -r '.data.repository.pullRequest | .baseRefOid + "..." + .headRefOid' "$fixture/pr")" ]]
+    [[ "$4" == *"/compare/$(jq -r '.data.repository.pullRequest | .baseRef.target.oid + "..." + .headRefOid' "$fixture/pr")" ]] || exit 1
     cat "$fixture/comparison" ;;
   "api -X POST repos/me/repo/git/refs --input -")
     echo backup >>"$fixture/order"
@@ -52,10 +56,10 @@ refuse() {
   [[ ! -e "$fixture/task" ]]
 }
 input() {
-  pr ".baseRefName=\"main\" | ($1)"
+  pr ".baseRefName=\"main\" | .baseRef={name:\"main\",target:{oid:.baseRefOid}} | ($1)"
   cp "$fixture/pr" "$fixture/recheck"
   jq '.data |= {viewer,search:{nodes:[.repository.pullRequest]}}' "$fixture/pr" >"$fixture/list"
-  jq '.data.repository.pullRequest | {base_commit:{sha:.baseRefOid},behind_by:2,commits:[{sha:.headRefOid}],
+  jq '.data.repository.pullRequest | {base_commit:{sha:.baseRef.target.oid},behind_by:2,commits:[{sha:.headRefOid}],
     files:[{filename:"a.go",status:"added",additions:1,patch:"@@ -0,0 +1 @@\n+added"}]}' "$fixture/pr" >"$fixture/comparison"
   : >"$fixture/order"
 }
@@ -151,10 +155,15 @@ jq -se 'any(.[]; .kind=="Task" and .spec.workspace.mergeSHA==("b"*40))' "$fixtur
 mutation='del(.spec.workspace.mergeSHA)' refuse 'dropped publication fields' --update-branch "$mine"
 [[ "$(cat "$fixture/order")" == preflight ]]
 input '.'
-jq '.data.repository.pullRequest.baseRefOid=("c"*40)' "$fixture/pr" >"$fixture/recheck"
+jq '.data.repository.pullRequest.baseRef.target.oid=("c"*40)' "$fixture/pr" >"$fixture/recheck"
 run --update-branch "$mine"
 grep -q 'changed before submission' "$fixture/log"
 [[ "$(cat "$fixture/order")" == preflight && ! -e "$fixture/task" ]]
+for missing in 'del(.baseRef)' '.baseRef.target.oid=null' '.baseRef.name="other"'; do
+  input "$missing"
+  refuse 'could not verify the pull request' --update-branch "$mine"
+  [[ ! -s "$fixture/order" && ! -e "$fixture/task" ]] || exit 1
+done
 input '.'
 echo '{}' >"$fixture/comparison"
 refuse 'could not verify how far' --update-branch "$mine"
@@ -187,6 +196,18 @@ run --update-branch "$mine"
 [[ "$(paste -sd , "$fixture/order")" == preflight,backup,verify && ! -e "$fixture/task" ]]
 grep -q 'current approval' "$fixture/log"
 mv "$fixture/recheck-after-backup" "$fixture/late"
+input '.baseRef.target.oid=("e"*40)'
+jq '.data.repository.pullRequest.baseRef.target.oid=("f"*40)' "$fixture/pr" >"$fixture/recheck-after-backup"
+run --update-branch "$mine"
+grep -q 'changed before submission' "$fixture/log"
+[[ "$(paste -sd , "$fixture/order")" == preflight,backup,verify && ! -e "$fixture/task" ]] || exit 1
+mv "$fixture/recheck-after-backup" "$fixture/late-base"
+input '.baseRef.target.oid=("e"*40)'
+run --update-branch --mine me/repo
+jq -e '.spec.workspace.mergeSHA==("e"*40) and .spec.workspace.prBaseBranch=="main" and
+  (.spec.prompt | contains("eeeeeeeeeeee"))' "$fixture/task" >/dev/null
+[[ "$(paste -sd , "$fixture/order")" == preflight,backup,verify,submit ]] || exit 1
+mv "$fixture/task" "$fixture/live-base"
 for state in CLEAN BEHIND DIRTY; do
   input ".mergeStateStatus=\"$state\""
   run --update-branch --mine me/repo --signoff --automation-trailer
@@ -213,7 +234,7 @@ input '.'
 run --update-branch --mine me/repo
 grep -q "already covers" "$fixture/log"
 [[ ! -s "$fixture/order" && ! -e "$fixture/task" ]]
-input '.baseRefOid=("d"*40) | .commits.nodes[0].commit.message="Orka-Shepherd: automated"'
+input '.baseRef.target.oid=("d"*40) | .commits.nodes[0].commit.message="Orka-Shepherd: automated"'
 run --update-branch --mine me/repo
 jq -se '.[0].metadata.name!=.[1].metadata.name and .[1].spec.workspace.mergeSHA==("d"*40)' \
   "$fixture/after-repair" "$fixture/task" >/dev/null
